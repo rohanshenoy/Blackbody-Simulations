@@ -22,6 +22,12 @@ plain callable; this module never imports ``bbsim.stop``). It is read again at e
 starts within ``LOCK_MARGIN_S`` of it (``LockWindowClosed``), and no lock wait or launch lease's settle goes past
 deadline − ``LOCK_MARGIN_S``. A settle cut that way neither releases nor retains its lease, which stays held.
 
+The lock's handoffs and the launch lease's hold TERM and USR1 (``_signals_blocked``: this thread's mask and, in the
+main thread, a recorder in place of their handlers). The hold runs from the durable step (the lock directory made,
+the lease written) to the ``try`` whose ``finally`` releases or settles it, and across the lock's release. A signal in
+between is therefore taken where it is cleaned up (CDX-049, CDX-052). Every wait for the lock runs unblocked, with
+nothing held.
+
 Reservations: ``<root>/reservations/<id>.json`` {id, kind, slots, cap, state, job_id, context, created_utc, events,
 sbatch_argv, throttle_target}, state ``pending`` (sbatch in flight, or a direct session's slot), ``bound`` (to a Slurm
 job id; an array's parent id), ``uncertain`` (sbatch's answer was ambiguous) or ``released``. Every record is written
@@ -125,9 +131,11 @@ import math
 import os
 import re
 import secrets
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -1395,6 +1403,166 @@ class _Reconciled:
     queued: int                             # our counted slots that may still start and hold no lease yet (OR-045)
 
 
+# The handoffs (CDX-049, CDX-052): TERM and USR1 held from the step that creates something durable (the lock
+# directory, a lease record) to the try whose finally removes or settles it.
+
+_STOP_SIGNALS = (signal.SIGTERM, signal.SIGUSR1)
+_REOPEN_TRIES = 8
+
+
+class _Handoffs(threading.local):
+    """This thread's open blocks: how deeply they nest, the mask and (main thread) the TERM and USR1 handlers the
+    outermost one found, and the signals the recorder has taken since, in arrival order."""
+
+    def __init__(self) -> None:
+        self.depth = 0
+        self.mask: Any = None
+        self.handlers: dict[int, Any] = {}
+        self.recorded: list[int] = []
+
+
+_handoffs = _Handoffs()
+
+
+def _record_signal(signum: int, frame: Any) -> None:
+    """TERM's and USR1's handler inside a block (main thread only): the signal is kept for the outermost lift."""
+    _handoffs.recorded.append(signum)
+
+
+def _close(state: _Handoffs) -> tuple[Any, dict[int, Any]]:
+    """Block TERM and USR1 in this thread and, in the main thread, put ``_record_signal`` in place of their handlers;
+    the mask and the handlers found. A handler set outside Python (``getsignal`` None) cannot be put back, so it is
+    left in place and the mask alone holds its signal. A failure puts back what was changed: CPython runs a pending
+    handler after ``pthread_sigmask`` has changed the mask, so the mask is read first and changed inside the ``try``."""
+    found = signal.pthread_sigmask(signal.SIG_BLOCK, ())    # read only: a handler raising here has changed nothing
+    swapped: dict[int, Any] = {}
+    try:
+        signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+        if threading.current_thread() is threading.main_thread():
+            for signum in _STOP_SIGNALS:
+                previous = signal.getsignal(signum)
+                if previous is None:
+                    continue
+                signal.signal(signum, _record_signal)
+                swapped[signum] = previous
+    except BaseException:
+        _reopen(found, swapped, state)
+        raise
+    return found, swapped
+
+
+def _reopen(mask: Any, handlers: Mapping[int, Any], state: _Handoffs) -> BaseException | None:
+    """Undo ``_close``, in this order: put ``handlers`` back; deliver each recorded signal to this thread, once and in
+    arrival order, each made pending while blocked and taken at its own unblock, so the handler put back runs here;
+    then set ``mask``, which takes any signal still pending. Returns the first exception a handler raised (a stop's
+    ``SystemExit``), for the caller to raise. A handler that runs at any other point (a signal delivered to another
+    thread meanwhile) is caught the same way and the steps resume, so none is skipped."""
+    todo = list(handlers.items())
+    caught: BaseException | None = None
+    tries = _REOPEN_TRIES + len(todo) + len(state.recorded)
+    for _ in range(tries):
+        try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+            while todo:
+                signum, handler = todo[0]
+                signal.signal(signum, handler)
+                del todo[0]
+            while state.recorded:
+                signum = state.recorded[0]
+                signal.pthread_kill(threading.get_ident(), signum)     # pending: blocked in this thread
+                del state.recorded[0]
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, (signum,))   # taken here by the handler put back
+                signal.pthread_sigmask(signal.SIG_BLOCK, (signum,))
+            break
+        except BaseException as exc:            # noqa: BLE001 - a handler's exit; raised by the caller, after the mask
+            if caught is None:
+                caught = exc
+    else:
+        log.error("signal handoff: the TERM and USR1 handlers or recorded signals could not be put back after %d "
+                  "tries; %d recorded signal(s) not delivered", tries, len(state.recorded))
+    try:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    except BaseException as exc:                # noqa: BLE001 - a pending signal's handler; the mask is set
+        if caught is None:
+            caught = exc
+    return caught
+
+
+class _SignalBlock:
+    """An open block of ``_signals_blocked``: ``lift`` (or the end of a ``with``) puts back what it found."""
+
+    def __init__(self) -> None:
+        state = _handoffs
+        self._lifted = False
+        self._outermost = not state.depth
+        if self._outermost:
+            state.mask, state.handlers = _close(state)
+            self._found = state.mask
+        else:
+            self._found = signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+        state.depth += 1
+
+    def lift(self) -> None:
+        """Put back what this block found, once; later calls do nothing. An inner block sets the mask it found and
+        delivers nothing. The outermost puts the handlers back, delivers each recorded signal to them in arrival
+        order, then unblocks: a signal that came during the block is taken here, and its handler's exception (a stop's
+        ``SystemExit``) is raised from here, so ``lift`` goes first inside the ``try`` that cleans up."""
+        if self._lifted:
+            return
+        self._lifted = True
+        state = _handoffs
+        state.depth -= 1
+        if not self._outermost:
+            signal.pthread_sigmask(signal.SIG_SETMASK, self._found)
+            return
+        handlers, state.mask, state.handlers = state.handlers, None, {}
+        caught = _reopen(self._found, handlers, state)
+        if caught is not None:
+            raise caught
+
+    def __enter__(self) -> _SignalBlock:
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.lift()
+
+
+def _signals_blocked() -> _SignalBlock:
+    """Hold TERM and USR1 from now until the returned block's ``lift`` (or the end of its ``with``): a handoff from a
+    durable step (the lock directory made, a lease written) to the ``try`` whose ``finally`` undoes or settles it, so
+    a signal in between is taken inside that ``try`` (CDX-049, CDX-052).
+
+    The block is ``signal.pthread_sigmask``, which holds a signal for this thread only: another thread that leaves TERM
+    unblocked can still be handed a process-directed one, and Python then runs the handler in the main thread. So in
+    the main thread the outermost block also puts a recorder in place of the TERM and USR1 handlers; its lift puts
+    them back, delivers each recorded signal once, in arrival order, then unblocks. SIG_DFL and SIG_IGN keep their
+    meaning, since the recorded signal is delivered under them. Blocks nest: an inner one sets back the mask it found
+    and delivers nothing; only the outermost delivers, and after any exit the mask and handlers are those found before
+    it. Outside the main thread ``signal.signal`` is not allowed and Python runs no handler, so there the mask alone
+    holds the signal. Blocks are lifted in the reverse order of their making."""
+    return _SignalBlock()
+
+
+@contextmanager
+def _signals_open() -> Iterator[None]:
+    """For a wait between lock attempts: the signal state found before this thread's outermost block (its mask and,
+    in the main thread, its handlers), each recorded signal delivered first, so a stop raises here, with nothing held
+    and before the wait begins. Afterwards, raised or not, the block is in force again. Outside a block, nothing
+    changes. Under the lease's handoff this is still before the lease is written: ``acquire_lease`` writes it inside its
+    one locked section, after the lock's wait (CDX-052, HF-059)."""
+    state = _handoffs
+    if not state.depth:
+        yield
+        return
+    caught = _reopen(state.mask, state.handlers, state)
+    try:
+        if caught is not None:
+            raise caught
+        yield
+    finally:
+        _close(state)
+
+
 def _no_deadline() -> None:
     """The deadline of a guard outside a run's stop: none."""
     return None
@@ -1471,13 +1639,20 @@ class Guard:
             finally:
                 self._depth -= 1
             return
-        nonce = self._acquire()
-        self._nonce, self._depth = nonce, 1
+        nonce, handoff = self._acquire()
         try:
+            self._nonce, self._depth = nonce, 1
+            handoff.lift()                      # a TERM or USR1 held since the mkdir is taken here (CDX-049)
             yield
         finally:
             self._depth, self._nonce = 0, None
-            self._release(nonce)
+            try:
+                release = _signals_blocked()    # and one during the release, once the lock is gone (CDX-049)
+            except BaseException:               # one taken as the block began: the lock is still released
+                self._release(nonce)
+                raise
+            with release:
+                self._release(nonce)
 
     def lock_window_s(self) -> float | None:
         """Seconds left in which a locked section may still start: a stop's deadline less ``LOCK_MARGIN_S`` less now,
@@ -1497,48 +1672,63 @@ class Guard:
                                    "waiting)")
         return left
 
-    def _acquire(self) -> str:
-        """Make the lock directory and write its owner record; the nonce. Contention is retried every ``LOCK_POLL_S``
-        for ``lock_timeout_s``. A stop's deadline is read again at every attempt: with under ``LOCK_MARGIN_S`` left no
-        attempt is made (``LockWindowClosed``), and no wait goes past deadline − ``LOCK_MARGIN_S`` (HF-059)."""
+    def _acquire(self) -> tuple[str, _SignalBlock]:
+        """Make the lock directory and write its owner record; the nonce, and the handoff's still open signal block.
+        Contention is retried every ``LOCK_POLL_S`` for ``lock_timeout_s``. A stop's deadline is read again at every
+        attempt: with under ``LOCK_MARGIN_S`` left no attempt is made (``LockWindowClosed``), and no wait goes past
+        deadline − ``LOCK_MARGIN_S`` (HF-059).
+
+        Each attempt holds TERM and USR1 (``_signals_blocked``) from just before ``os.mkdir``. A failed attempt lifts
+        its block, and the wait runs in the signal state found before this thread's outermost block
+        (``_signals_open``), so a stop raises there with nothing held. On success the block stays open, and ``locked``
+        lifts it first thing inside the ``try`` whose ``finally`` releases the lock (CDX-049)."""
         start = time.monotonic()
         limit = start + self.lock_timeout_s
         while True:
             self._open_window(start)
+            handoff = _signals_blocked()
             try:
                 os.mkdir(self._lock)
-                break
             except FileExistsError:
-                pass
-            except OSError as exc:
-                raise GuardRefused(f"cannot create the guard lock {self._lock}: {exc}") from exc
+                handoff.lift()
+            except BaseException as exc:
+                handoff.lift()
+                if isinstance(exc, OSError):
+                    raise GuardRefused(f"cannot create the guard lock {self._lock}: {exc}") from exc
+                raise
+            else:
+                break
             if time.monotonic() >= limit:
                 raise GuardRefused(self._lock_timeout_message(self.lock_info()))
             pause = LOCK_POLL_S
             left = self._open_window(start)
             if left is not None:
                 pause = min(pause, left)
-            time.sleep(pause)
+            with _signals_open():
+                time.sleep(pause)
         nonce = secrets.token_hex(16)
         try:
             _write_json_atomic(self._lock / _OWNER, {"nonce": nonce, "utc": self._now(), **_owner_identity()})
         except BaseException:
             # The directory is ours and holds no complete record: remove it, or leave it for recover-lock.
             try:
-                children = list(self._lock.iterdir())
-            except OSError:
-                children = []
-            for child in children:
                 try:
-                    child.unlink()
+                    children = list(self._lock.iterdir())
+                except OSError:
+                    children = []
+                for child in children:
+                    try:
+                        child.unlink()
+                    except OSError:
+                        pass
+                try:
+                    os.rmdir(self._lock)
                 except OSError:
                     pass
-            try:
-                os.rmdir(self._lock)
-            except OSError:
-                pass
+            finally:
+                handoff.lift()
             raise
-        return nonce
+        return nonce, handoff
 
     def _release(self, nonce: str) -> None:
         owner, _ = _read_json(self._lock / _OWNER)
@@ -2634,17 +2824,21 @@ def launch_lease_from_env(identity: dict, *, cleanup_wait_s: float = CLEANUP_WAI
     found = check_job_guard()
     guard = Guard(found["root"], scheduler if scheduler is not None else SlurmScheduler(),
                   lock_timeout_s=IN_JOB_LOCK_TIMEOUT_S, observer=observer, deadline=deadline)
-    lease = LaunchLease(guard.acquire_lease(reservation_id=found["reservation"], identity=identity), guard)
-    try:
-        yield lease
-    finally:
-        if not lease.settled:
-            try:
-                settle_lease(guard, lease, wait_s=wait)
-            except Exception as exc:            # noqa: BLE001 - the lease stays held; never mask the body's error
-                log.error("launch lease %s could not be settled (%s: %s); it stays held until python -m "
-                          "bbsim.licence_guard --root %s release %s --confirm-cleanup REASON after scope-check on its "
-                          "host", lease, type(exc).__name__, exc, guard.root, lease)
+    # CDX-052: TERM and USR1 are held from before the lease is written to the try below, whose finally settles it; a
+    # wait for the guard lock inside acquire_lease runs unblocked, before anything is written (_signals_open).
+    with _signals_blocked() as handoff:
+        lease = LaunchLease(guard.acquire_lease(reservation_id=found["reservation"], identity=identity), guard)
+        try:
+            handoff.lift()                      # a signal held since the lease was written is taken here
+            yield lease
+        finally:
+            if not lease.settled:
+                try:
+                    settle_lease(guard, lease, wait_s=wait)
+                except Exception as exc:        # noqa: BLE001 - the lease stays held; never mask the body's error
+                    log.error("launch lease %s could not be settled (%s: %s); it stays held until python -m "
+                              "bbsim.licence_guard --root %s release %s --confirm-cleanup REASON after scope-check on "
+                              "its host", lease, type(exc).__name__, exc, guard.root, lease)
 
 
 def describe_evidence(evidence: Mapping[str, Any] | None) -> str:
