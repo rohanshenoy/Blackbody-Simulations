@@ -22,6 +22,12 @@ plain callable; this module never imports ``bbsim.stop``). It is read again at e
 starts within ``LOCK_MARGIN_S`` of it (``LockWindowClosed``), and no lock wait or launch lease's settle goes past
 deadline − ``LOCK_MARGIN_S``. A settle cut that way neither releases nor retains its lease, which stays held.
 
+The stop itself (``stop_lease_scope``, HF-059) makes no AEDT call and starts no subprocess. It signals the lease's kill
+set (``ProcScopeObserver.kill_set``: its recorded processes alive and the launcher's own cgroup since the launch)
+through a pidfd verified against each process's start, TERM then KILL, polls the scope root empty without the lock on
+the live deadline, and releases only through ``release_lease``, its one locked section. A settle that a stop's deadline
+reaches hands over to it. Otherwise the lease stays held as it is, never retained (HF-058(2)).
+
 The lock's handoffs and the launch lease's hold TERM and USR1 (``_signals_blocked``: this thread's mask and, in the
 main thread, a recorder in place of their handlers). The hold runs from the durable step (the lock directory made,
 the lease written) to the ``try`` whose ``finally`` releases or settles it, and across the lock's release. A signal in
@@ -238,6 +244,9 @@ _LEASE_ID = re.compile(r"l[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
 # Launch leases (HF-058(2)): the in-job wait for an owned AEDT scope to stop after release_desktop, and its poll.
 CLEANUP_WAIT_S = 120.0
 CLEANUP_POLL_S = 2.0
+# A run's stop of its launch scope (HF-059): KILL this long after TERM, to what is left; the scope polled this often.
+STOP_KILL_AFTER_S = 5.0
+STOP_POLL_S = 0.5
 LEASE_ACQUIRED, LEASE_LAUNCHING, LEASE_RETAINED = "acquired", "launching", "retained"
 LEASE_STATES = (LEASE_ACQUIRED, LEASE_LAUNCHING, LEASE_RETAINED, LEASE_RELEASED)
 EXITED_STATES = frozenset({"Z", "X"})          # exited, not yet reaped: holds no licence
@@ -1212,6 +1221,59 @@ class ProcScopeObserver:
             (result["exited"] if st["state"] in EXITED_STATES else result["live"]).append(entry)
         result["complete"] = True
         return result
+
+    def kill_set(self, scope: Mapping[str, Any], processes: Sequence[Mapping[str, Any]]) -> list[dict]:
+        """What a run's stop signals (HF-059), read without the lock: {pid, start, comm, why}, each process once.
+
+        First each recorded process alive with its recorded start (``why`` ``recorded <role>``), then every process of
+        the launcher's own cgroup (``cgroup.dir``, not the scope root) that started at or after ``begin_ticks``
+        (``launcher_cgroup``). The launcher, its recorded ancestors and exited processes are left out. Inside a job the
+        launcher's cgroup is the batch step's task cgroup: slurmstepd and the extern step, where an adopted ssh login
+        lands, are outside it, so they are never signalled, though the scope root, which cleanup must find empty, holds
+        them. On another host or boot the set is empty. A process or cgroup that cannot be read is left out; ``scope``
+        then fails closed."""
+        if scope.get("host") != self.host() or scope.get("boot_id") != self.boot_id():
+            return []
+        launcher = scope.get("launcher") if isinstance(scope.get("launcher"), Mapping) else {}
+        own = {(a.get("pid"), a.get("start")) for a in scope.get("ancestors") or [] if isinstance(a, Mapping)}
+        found: list[dict] = []
+        taken: set[tuple[int, str]] = set()
+
+        def take(st: dict, why: str) -> None:
+            key = (st["pid"], st["start"])
+            if st["pid"] == launcher.get("pid") or key in own or key in taken or st["state"] in EXITED_STATES:
+                return
+            taken.add(key)
+            found.append({"pid": st["pid"], "start": st["start"], "comm": st["comm"], "why": why})
+
+        for p in processes:
+            pid, start = p.get("pid"), p.get("start")
+            if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not start:
+                continue
+            try:
+                st = self.stat(pid)
+            except OSError:
+                continue
+            if st is not None and st["start"] == start:
+                take(st, f"recorded {p.get('role') or 'process'}")
+        cg = scope.get("cgroup") if isinstance(scope.get("cgroup"), Mapping) else {}
+        begin = scope.get("begin_ticks")
+        if not cg.get("readable") or not cg.get("dir") or isinstance(begin, bool) or not isinstance(begin, int):
+            return found
+        try:
+            listed = self._listing(Path(cg["dir"]))
+        except OSError as exc:
+            log.warning("stop: the launcher's cgroup %s cannot be read (%s); only recorded processes are signalled",
+                        cg["dir"], exc)
+            return found
+        for pid in sorted(listed):
+            try:
+                st = self.stat(pid)
+            except OSError:
+                continue
+            if st is not None and st["starttime"] >= begin:
+                take(st, "launcher_cgroup")
+        return found
 
     def job_processes(self, job_id: str) -> dict:
         """Every process on this host whose ``/proc/<pid>/cgroup`` has the path component ``job_<job_id>``."""
@@ -2798,15 +2860,19 @@ def check_job_guard(*, kinds: Sequence[str] | None = None, env: Mapping[str, str
 
 class LaunchLease(str):
     """A launch lease's id (a ``str``) with the ``Guard`` that holds it. ``settled`` is set True by whatever has
-    already settled the lease (a stop's own release), so that ``launch_lease_from_env`` does not settle it again."""
+    already settled the lease (a stop's own release), so that ``launch_lease_from_env`` does not settle it again.
+    ``stop_report`` is the report of a stop the settle handed the lease to (``stop_lease_scope``), kept beside the
+    run's own result; None otherwise."""
 
     guard: Guard
     settled: bool = False
+    stop_report: dict | None = None
 
     def __new__(cls, lease_id: str, guard: Guard) -> LaunchLease:
         obj = super().__new__(cls, lease_id)
         obj.guard = guard
         obj.settled = False
+        obj.stop_report = None
         return obj
 
 
@@ -2876,13 +2942,25 @@ def settle_lease(guard: Guard, lease_id: str, *, wait_s: float, poll_s: float | 
     and release the lease on ``stopped``, recording ``cleanup_waited_s``; otherwise keep it held, record the wait and
     log the scope seen (R-j, HF-058(2)). True if released.
 
-    A stop's deadline (the guard's ``deadline``) ends the wait by deadline − ``LOCK_MARGIN_S``. After that no locked
-    section starts, so the lease is neither released nor retained: it stays held as it is, and the log names the
-    bridge README's L-1 and L-2, which release it (HF-059, HF-058(2))."""
+    A stop's deadline (the guard's ``deadline``, set by a signal in the way out) found while the scope is not seen
+    stopped, or a lock wait it cut (``LockWindowClosed``), hands the lease over to ``stop_lease_scope`` on this
+    settle's clock, not to a shorter passive wait (R-4): a survivor of ``release_desktop`` is signalled, and the lease
+    is released by verified cleanup or stays held as it is, never retained, with the bridge README's L-1 and L-2
+    logged. The answer is then the stop's release; its report is kept on a ``LaunchLease`` as ``stop_report``, beside
+    the run's own result, which the settle never changes (HF-059, HF-058(2))."""
     wait = _check_wait(wait_s, "wait_s")
     poll = CLEANUP_POLL_S if poll_s is None else _check_wait(poll_s, "poll_s")
     start = time.monotonic()
     status = "unknown"
+
+    def hand_over() -> bool:
+        report = stop_lease_scope(guard, lease_id, deadline=guard.deadline, sleep=time.sleep, clock=time.monotonic)
+        if isinstance(lease_id, LaunchLease):
+            lease_id.stop_report = report
+        log.info("launch lease %s: a stop came during the settle (cleanup %s, after %.1f s); the stop's outcome: %s, "
+                 "%s", lease_id, status, time.monotonic() - start, report["outcome"], report["reason"])
+        return report["release"]
+
     try:
         while True:
             status = guard.cleanup_status(lease_id)
@@ -2890,6 +2968,8 @@ def settle_lease(guard: Guard, lease_id: str, *, wait_s: float, poll_s: float | 
                                                            cleanup_waited_s=round(time.monotonic() - start, 3)):
                 log.info("launch lease %s released: its launch scope stopped", lease_id)
                 return True
+            if guard.deadline() is not None:    # a stop in the way out, the scope not yet stopped (R-4)
+                return hand_over()
             elapsed = time.monotonic() - start
             if elapsed >= wait:
                 break
@@ -2900,18 +2980,8 @@ def settle_lease(guard: Guard, lease_id: str, *, wait_s: float, poll_s: float | 
             time.sleep(max(0.0, pause))
         waited = round(time.monotonic() - start, 3)
         guard.retain_lease(lease_id, cleanup_waited_s=waited)
-    except LockWindowClosed as exc:
-        try:
-            rec = guard.lease(lease_id)
-        except GuardError:
-            rec = {}
-        host = (rec.get("scope") or {}).get("host") if isinstance(rec.get("scope"), dict) else None
-        log.warning("launch lease %s kept held after %.1f s, neither released nor retained (state %s, cleanup %s): %s. "
-                    "It holds its solve slot until the bridge README's L-1 (scope_check.sbatch on host %s) shows "
-                    "SCOPE EMPTY and its L-2 releases it: python -m bbsim.licence_guard --root %s scope-check %s on "
-                    "that host, then release %s --confirm-cleanup REASON", lease_id, time.monotonic() - start,
-                    rec.get("state"), rec.get("cleanup", status), exc, host, guard.root, lease_id, lease_id)
-        return False
+    except LockWindowClosed:                    # a stop cut a lock wait: its stop still signals the scope
+        return hand_over()
     rec = guard.lease(lease_id)
     host = (rec.get("scope") or {}).get("host") if isinstance(rec.get("scope"), dict) else None
     log.warning("launch lease %s retained after %.1f s: cleanup %s (%s). It holds its solve slot until its scope is "
@@ -2919,6 +2989,163 @@ def settle_lease(guard: Guard, lease_id: str, *, wait_s: float, poll_s: float | 
                 "--confirm-cleanup REASON", lease_id, waited, status, describe_evidence(rec.get("cleanup_evidence")),
                 guard.root, lease_id, host, lease_id)
     return False
+
+
+def stop_lease_scope(guard: Guard, lease_id: str, *, deadline: Callable[[], float | None],
+                     send: Callable[[int, str, int], bool] | None = None, sleep: Callable[[float], None] = time.sleep,
+                     clock: Callable[[], float] = time.monotonic) -> dict:
+    """A run's stop of its launch scope, with no AEDT call and no subprocess (HF-059, HF-058(2)). It never raises.
+
+    In order, each stage reading ``deadline`` again (the live callable: a TERM after USR1 shortens a stop already under
+    way, R-1), on one monotonic ``clock``:
+    1. the kill set (``ProcScopeObserver.kill_set``), read without the lock;
+    2. TERM to each through ``send(pid, start, sig) -> bool`` (``pidfd_send`` by default, looked up at each call: a
+       process whose pid has another start by then is never signalled, R-5);
+    3. at TERM + ``STOP_KILL_AFTER_S`` or deadline − ``LOCK_MARGIN_S``, whichever is first, the kill set read again,
+       so a child started since TERM is in it, and KILL to each;
+    4. the scope root polled (``ProcScopeObserver.scope``) every ``STOP_POLL_S`` without the lock, until it is read in
+       full with no live process or until deadline − ``LOCK_MARGIN_S``;
+    5. only then ``release_lease``, the stop's one locked section, started only with ``LOCK_MARGIN_S`` left (R-16),
+       its lock wait cut by the guard's own deadline.
+
+    A lease never launched (no scope recorded) goes straight to 5 (CDX-052). A scope not seen empty, a closed lock
+    window (``LockWindowClosed``), a release that observes the scope otherwise under the lock, or any error leaves the
+    lease held as it is, with no ``retain_lease``, and the log names the bridge README's L-1 and L-2. Without a deadline
+    (no stop recorded) the stop bounds itself at ``CLEANUP_WAIT_S``. Known limit (R-16): the margin bounds when
+    ``release_lease`` starts, not how long its verification and record writes take; a shared-storage stall there that
+    outlives SIGKILL leaves the guard lock to K-1 and K-2, as for any crashed owner.
+
+    Returns {outcome ``verified_cleanup`` or ``held``, killed (every signal attempted, in order: pid, start, comm, why,
+    signal, sent), survivors (the live processes of the last scope read: pid, start, comm), scope_empty_after_s,
+    release, seconds_used, reason}.
+    """
+    t0 = clock()
+    report: dict[str, Any] = {"outcome": "held", "killed": [], "survivors": [], "scope_empty_after_s": None,
+                              "release": False, "seconds_used": 0.0, "reason": None}
+    send = pidfd_send if send is None else send
+    rec: dict = {}
+
+    def stop_at() -> float:
+        value = deadline()
+        return t0 + CLEANUP_WAIT_S if value is None else float(value)
+
+    def window() -> float:                      # seconds in which a locked section may still start
+        return stop_at() - LOCK_MARGIN_S - clock()
+
+    def signal_kill_set(scope: dict, sig: int) -> None:
+        try:
+            targets = guard.observer.kill_set(scope, rec.get("processes") or [])
+        except Exception as exc:                # noqa: BLE001 - nothing signalled; the scope's poll decides
+            log.warning("stop: launch lease %s: the kill set cannot be read (%s: %s)", lease_id, type(exc).__name__,
+                        exc)
+            return
+        name = signal.Signals(sig).name
+        for target in targets:
+            try:
+                sent = bool(send(target["pid"], target["start"], sig))
+            except Exception as exc:            # noqa: BLE001
+                log.warning("stop: %s to %s failed: %s: %s", name, target["pid"], type(exc).__name__, exc)
+                sent = False
+            report["killed"].append({**target, "signal": name, "sent": sent})
+        log.info("stop: launch lease %s: %s sent to %s", lease_id, name,
+                 ", ".join(f"{t['pid']} ({t['comm']}, {t['why']})" for t in targets) or "no process")
+
+    def run() -> str | None:
+        """Steps 1 to 5; the reason the lease stays held, or None once it is released."""
+        nonlocal rec
+        rec = guard.lease(lease_id)             # read without the lock: records are replaced atomically
+        scope = rec.get("scope")
+        if isinstance(scope, dict):
+            signal_kill_set(scope, signal.SIGTERM)
+            term_at = clock()
+            while (left := min(term_at + STOP_KILL_AFTER_S - clock(), window())) > 0:
+                sleep(min(STOP_POLL_S, left))
+            signal_kill_set(scope, signal.SIGKILL)
+            while True:
+                try:
+                    seen = dict(guard.observer.scope(scope))
+                except Exception as exc:        # noqa: BLE001
+                    seen = {"complete": False, "reason": f"the observer failed: {type(exc).__name__}: {exc}"}
+                live = seen.get("live") or []
+                report["survivors"] = [{k: p.get(k) for k in ("pid", "start", "comm")} for p in live]
+                if seen.get("complete") and not live:
+                    report["scope_empty_after_s"] = round(clock() - t0, 3)
+                    break
+                left = window()
+                if left <= 0:
+                    what = (f"{len(live)} live: " + ", ".join(f"{p.get('pid')} ({p.get('comm')})" for p in live)
+                            if seen.get("complete") else f"not read in full: {seen.get('reason')}")
+                    return (f"the launch scope was not seen empty by deadline − {LOCK_MARGIN_S:g} s ({what}), so "
+                            "release_lease was not started")
+                sleep(min(STOP_POLL_S, left))
+        left = window()
+        if left < 0:
+            return (f"the lock window closed: the deadline is {left + LOCK_MARGIN_S:.1f} s away, under the "
+                    f"{LOCK_MARGIN_S:g} s within which no locked section starts, so release_lease was not started "
+                    "(HF-059)")
+        try:
+            released = guard.release_lease(lease_id, cleanup_waited_s=round(clock() - t0, 3))
+        except LockWindowClosed as exc:
+            return f"the lock window closed while release_lease waited for the guard lock: {exc}"
+        if released:
+            return None
+        try:
+            after = guard.lease(lease_id)
+        except GuardError:
+            after = {}
+        return (f"release_lease observed cleanup {after.get('cleanup')} under the lock "
+                f"({describe_evidence(after.get('cleanup_evidence'))})")
+
+    try:
+        reason = run()
+    except Exception as exc:                    # noqa: BLE001 - the stop never raises; the lease stays held
+        reason = f"the stop failed: {type(exc).__name__}: {exc}"
+    if reason is None:
+        report.update(outcome="verified_cleanup", release=True,
+                      reason="the launch scope was verified empty and release_lease released the lease")
+    else:
+        report["reason"] = reason
+    report["seconds_used"] = round(clock() - t0, 3)
+    if report["release"]:
+        log.info("stop: launch lease %s released by verified cleanup after %.1f s", lease_id, report["seconds_used"])
+        return report
+    scope = rec.get("scope") if isinstance(rec.get("scope"), dict) else {}
+    log.warning("stop: launch lease %s kept held after %.1f s, neither released nor retained: %s. It holds its solve "
+                "slot until the bridge README's L-1 (scope_check.sbatch on host %s) shows SCOPE EMPTY and its L-2 "
+                "releases it: python -m bbsim.licence_guard --root %s scope-check %s on that host, then release %s "
+                "--confirm-cleanup REASON", lease_id, report["seconds_used"], report["reason"],
+                scope.get("host") or "of the lease", guard.root, lease_id, lease_id)
+    return report
+
+
+def pidfd_send(pid: int, start: str | None, sig: int, *, proc_root: str | os.PathLike = "/proc") -> bool:
+    """``stop_lease_scope``'s default ``send`` (HF-059, R-5): signal ``pid`` only while it is the process that started
+    at ``start``. It opens a pidfd for the pid, then compares the start in ``<proc_root>/<pid>/stat``, and only then
+    signals through the pidfd, which names that process alone: one that exits after the check, whose pid is then
+    taken, cannot be signalled. True if the signal was sent. Without ``os.pidfd_open`` and ``signal.pidfd_send_signal``
+    (macOS, or Linux before 5.3) nothing is ever signalled, so a stop there keeps its lease held (HF-058(2)). It never
+    falls back to ``os.kill`` and starts no subprocess."""
+    open_pidfd = getattr(os, "pidfd_open", None)
+    send_through = getattr(signal, "pidfd_send_signal", None)
+    if open_pidfd is None or send_through is None or not start:
+        return False
+    try:
+        fd = open_pidfd(pid)
+    except OSError:
+        return False
+    try:
+        st = ProcScopeObserver(proc_root).stat(pid)
+        if st is None or st["start"] != start:
+            return False
+        send_through(fd, sig)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def scope_check(guard: Guard, lease_id: str) -> tuple[bool, list[str]]:
