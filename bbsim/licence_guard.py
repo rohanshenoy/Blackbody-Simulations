@@ -23,10 +23,11 @@ starts within ``LOCK_MARGIN_S`` of it (``LockWindowClosed``), and no lock wait o
 deadline − ``LOCK_MARGIN_S``. A settle cut that way neither releases nor retains its lease, which stays held.
 
 The stop itself (``stop_lease_scope``, HF-059) makes no AEDT call and starts no subprocess. It signals the lease's kill
-set (``ProcScopeObserver.kill_set``: its recorded processes alive and the launcher's own cgroup since the launch)
-through a pidfd verified against each process's start, TERM then KILL, polls the scope root empty without the lock on
-the live deadline, and releases only through ``release_lease``, its one locked section. A settle that a stop's deadline
-reaches hands over to it. Otherwise the lease stays held as it is, never retained (HF-058(2)).
+set (``ProcScopeObserver.kill_set``: its recorded processes alive and, since the launch, the members of a batch step's
+own task cgroup or elsewhere the launcher's descendants) through a pidfd verified against each process's start, TERM
+then KILL, polls the scope root empty without the lock on the live deadline, and releases only through
+``release_lease``, its one locked section. A settle that a stop's deadline reaches hands over to it. Otherwise the
+lease stays held as it is, never retained (HF-058(2)).
 
 The lock's handoffs and the launch lease's hold TERM and USR1 (``_signals_blocked``: this thread's mask and, in the
 main thread, a recorder in place of their handlers). The hold runs from the durable step (the lock directory made,
@@ -1225,13 +1226,20 @@ class ProcScopeObserver:
     def kill_set(self, scope: Mapping[str, Any], processes: Sequence[Mapping[str, Any]]) -> list[dict]:
         """What a run's stop signals (HF-059), read without the lock: {pid, start, comm, why}, each process once.
 
-        First each recorded process alive with its recorded start (``why`` ``recorded <role>``), then every process of
-        the launcher's own cgroup (``cgroup.dir``, not the scope root) that started at or after ``begin_ticks``
-        (``launcher_cgroup``). The launcher, its recorded ancestors and exited processes are left out. Inside a job the
-        launcher's cgroup is the batch step's task cgroup: slurmstepd and the extern step, where an adopted ssh login
-        lands, are outside it, so they are never signalled, though the scope root, which cleanup must find empty, holds
-        them. On another host or boot the set is empty. A process or cgroup that cannot be read is left out; ``scope``
-        then fails closed."""
+        First each recorded process alive with its recorded start (``why`` ``recorded <role>``). Then, of the processes
+        started at or after ``begin_ticks``:
+        - when the launcher's recorded cgroup is a Slurm batch step's task cgroup (``job_<SLURM_JOB_ID>/step_batch/
+          .../task_<n>``), every process of it (``launcher_cgroup``): that cgroup holds the batch script's tree alone,
+          so it also catches a child already reparented away from the launcher;
+        - anywhere else (a login session's scope, an interactive or extern step, no Slurm), only the launcher's live
+          descendants (``launcher_descendant``): such a cgroup is shared with the user's shell, tmux and other runs,
+          whose processes, orphans reparented to init among them, are never ours to signal.
+        The choice reads the cgroup path recorded at launch, not the cgroup now, so it is fixed when the scope is
+        recorded and a stop can never widen it. The launcher, its recorded ancestors and exited processes are left out.
+        In a batch step slurmstepd and the extern step, where an adopted ssh login lands, are outside the launcher's
+        cgroup, so they are never signalled, though the scope root, which cleanup must find empty, holds them. On
+        another host or boot the set is empty. A process or cgroup that cannot be read is left out; ``scope`` then
+        fails closed (HF-058(2))."""
         if scope.get("host") != self.host() or scope.get("boot_id") != self.boot_id():
             return []
         launcher = scope.get("launcher") if isinstance(scope.get("launcher"), Mapping) else {}
@@ -1258,21 +1266,33 @@ class ProcScopeObserver:
                 take(st, f"recorded {p.get('role') or 'process'}")
         cg = scope.get("cgroup") if isinstance(scope.get("cgroup"), Mapping) else {}
         begin = scope.get("begin_ticks")
-        if not cg.get("readable") or not cg.get("dir") or isinstance(begin, bool) or not isinstance(begin, int):
+        if isinstance(begin, bool) or not isinstance(begin, int):
             return found
-        try:
-            listed = self._listing(Path(cg["dir"]))
-        except OSError as exc:
-            log.warning("stop: the launcher's cgroup %s cannot be read (%s); only recorded processes are signalled",
-                        cg["dir"], exc)
-            return found
-        for pid in sorted(listed):
+        if _batch_task_cgroup(cg.get("path"), scope.get("slurm_job_id")) and cg.get("readable") and cg.get("dir"):
+            why = "launcher_cgroup"
+            try:
+                pids = sorted(self._listing(Path(cg["dir"])))
+            except OSError as exc:
+                log.warning("stop: the launcher's cgroup %s cannot be read (%s); only recorded processes are signalled",
+                            cg["dir"], exc)
+                return found
+        else:
+            why = "launcher_descendant"
+            pid = launcher.get("pid")
+            try:
+                me = self.stat(pid) if isinstance(pid, int) and not isinstance(pid, bool) else None
+            except OSError:
+                me = None
+            if me is None or me["start"] != launcher.get("start"):
+                return found                    # not the recorded launcher: its tree is not this run's
+            pids = [d["pid"] for d in self.descendants(pid)]
+        for pid in pids:
             try:
                 st = self.stat(pid)
             except OSError:
                 continue
             if st is not None and st["starttime"] >= begin:
-                take(st, "launcher_cgroup")
+                take(st, why)
         return found
 
     def job_processes(self, job_id: str) -> dict:
@@ -1344,6 +1364,19 @@ def _job_cgroup_dir(path: str, directory: Path, job_id: str) -> Path | None:
     for _ in range(len(parts) - parts.index(token) - 1):
         job_dir = job_dir.parent
     return job_dir if job_dir.name == token else None
+
+
+def _batch_task_cgroup(path: Any, job_id: Any) -> bool:
+    """Whether a recorded cgroup path is a task cgroup of job ``job_id``'s batch step: ``job_<id>``, then
+    ``step_batch``, and a last component ``task_<n>`` (cgroup v2's ``.../job_<id>/step_batch/user/task_0``)."""
+    if not isinstance(path, str) or not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
+        return False
+    parts = [part for part in path.split("/") if part]
+    token = f"job_{job_id}"
+    if token not in parts or not re.fullmatch(r"task_[0-9]+", parts[-1]):
+        return False
+    after = parts[parts.index(token) + 1:]
+    return bool(after) and after[0] == "step_batch"
 
 
 def default_scope_observer() -> ProcScopeObserver:
@@ -2944,8 +2977,8 @@ def settle_lease(guard: Guard, lease_id: str, *, wait_s: float, poll_s: float | 
 
     A stop's deadline (the guard's ``deadline``, set by a signal in the way out) found while the scope is not seen
     stopped, or a lock wait it cut (``LockWindowClosed``), hands the lease over to ``stop_lease_scope`` on this
-    settle's clock, not to a shorter passive wait (R-4): a survivor of ``release_desktop`` is signalled, and the lease
-    is released by verified cleanup or stays held as it is, never retained, with the bridge README's L-1 and L-2
+    settle's clock, not to a shorter passive wait (HF-059): a survivor of ``release_desktop`` is signalled, and the
+    lease is released by verified cleanup or stays held as it is, never retained, with the bridge README's L-1 and L-2
     logged. The answer is then the stop's release; its report is kept on a ``LaunchLease`` as ``stop_report``, beside
     the run's own result, which the settle never changes (HF-059, HF-058(2))."""
     wait = _check_wait(wait_s, "wait_s")
@@ -2968,7 +3001,7 @@ def settle_lease(guard: Guard, lease_id: str, *, wait_s: float, poll_s: float | 
                                                            cleanup_waited_s=round(time.monotonic() - start, 3)):
                 log.info("launch lease %s released: its launch scope stopped", lease_id)
                 return True
-            if guard.deadline() is not None:    # a stop in the way out, the scope not yet stopped (R-4)
+            if guard.deadline() is not None:    # a stop in the way out, the scope not yet stopped (HF-059)
                 return hand_over()
             elapsed = time.monotonic() - start
             if elapsed >= wait:
@@ -2996,22 +3029,22 @@ def stop_lease_scope(guard: Guard, lease_id: str, *, deadline: Callable[[], floa
                      clock: Callable[[], float] = time.monotonic) -> dict:
     """A run's stop of its launch scope, with no AEDT call and no subprocess (HF-059, HF-058(2)). It never raises.
 
-    In order, each stage reading ``deadline`` again (the live callable: a TERM after USR1 shortens a stop already under
-    way, R-1), on one monotonic ``clock``:
+    In order, each stage reading ``deadline`` again (the live callable, so a TERM after USR1 shortens a stop already
+    under way), on one monotonic ``clock``:
     1. the kill set (``ProcScopeObserver.kill_set``), read without the lock;
     2. TERM to each through ``send(pid, start, sig) -> bool`` (``pidfd_send`` by default, looked up at each call: a
-       process whose pid has another start by then is never signalled, R-5);
+       process whose pid has another start by then is never signalled);
     3. at TERM + ``STOP_KILL_AFTER_S`` or deadline − ``LOCK_MARGIN_S``, whichever is first, the kill set read again,
        so a child started since TERM is in it, and KILL to each;
     4. the scope root polled (``ProcScopeObserver.scope``) every ``STOP_POLL_S`` without the lock, until it is read in
        full with no live process or until deadline − ``LOCK_MARGIN_S``;
-    5. only then ``release_lease``, the stop's one locked section, started only with ``LOCK_MARGIN_S`` left (R-16),
-       its lock wait cut by the guard's own deadline.
+    5. only then ``release_lease``, the stop's one locked section, started only with ``LOCK_MARGIN_S`` left
+       however long the scope's reads took, its lock wait cut by the guard's own deadline.
 
     A lease never launched (no scope recorded) goes straight to 5 (CDX-052). A scope not seen empty, a closed lock
     window (``LockWindowClosed``), a release that observes the scope otherwise under the lock, or any error leaves the
     lease held as it is, with no ``retain_lease``, and the log names the bridge README's L-1 and L-2. Without a deadline
-    (no stop recorded) the stop bounds itself at ``CLEANUP_WAIT_S``. Known limit (R-16): the margin bounds when
+    (no stop recorded) the stop bounds itself at ``CLEANUP_WAIT_S``. Known limit: the margin bounds when
     ``release_lease`` starts, not how long its verification and record writes take; a shared-storage stall there that
     outlives SIGKILL leaves the guard lock to K-1 and K-2, as for any crashed owner.
 
@@ -3119,9 +3152,9 @@ def stop_lease_scope(guard: Guard, lease_id: str, *, deadline: Callable[[], floa
 
 
 def pidfd_send(pid: int, start: str | None, sig: int, *, proc_root: str | os.PathLike = "/proc") -> bool:
-    """``stop_lease_scope``'s default ``send`` (HF-059, R-5): signal ``pid`` only while it is the process that started
-    at ``start``. It opens a pidfd for the pid, then compares the start in ``<proc_root>/<pid>/stat``, and only then
-    signals through the pidfd, which names that process alone: one that exits after the check, whose pid is then
+    """``stop_lease_scope``'s default ``send`` (HF-059, HF-058(2)): signal ``pid`` only while it is the process that
+    started at ``start``. It opens a pidfd for the pid, then compares the start in ``<proc_root>/<pid>/stat``, and only
+    then signals through the pidfd, which names that process alone: one that exits after the check, whose pid is then
     taken, cannot be signalled. True if the signal was sent. Without ``os.pidfd_open`` and ``signal.pidfd_send_signal``
     (macOS, or Linux before 5.3) nothing is ever signalled, so a stop there keeps its lease held (HF-058(2)). It never
     falls back to ``os.kill`` and starts no subprocess."""
