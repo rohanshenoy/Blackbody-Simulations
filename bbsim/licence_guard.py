@@ -2512,10 +2512,13 @@ class Guard:
 
         ``stopped`` needs independent complete evidence: no launch scope was ever recorded (``Hfss()`` was never
         called), the host has rebooted since, or the scope root's subtree (the whole job's cgroup inside a Slurm job,
-        the launcher's own outside one) was read in full on its host and holds none of the launch's processes. A
-        recorded desktop or solver alive with its start identity, or any process of that subtree started since the
-        launch, is ``live``. Anything else, an empty process list, a vanished or reused pid, another
-        host, an unreadable cgroup included, is ``unknown``. Accounting and Slurm's settings are never read here.
+        the launcher's own outside one) was read in full on its host and holds none of the launch's processes, and
+        every recorded process is resolved (gone, its pid reused, or exited). A recorded desktop or solver alive with
+        its start identity, or any process of that subtree started since the launch, is ``live``. A recorded process
+        that cannot be read or whose start cannot be compared is ``unknown`` (basis ``recorded_unresolved``) even beside
+        an empty subtree, since it may live outside it (CDX-051). Anything else, an empty process list, a vanished or
+        reused pid, another host, an unreadable cgroup included, is ``unknown``. Accounting and Slurm's settings are
+        never read here.
         """
         try:
             here = self.observer.host()
@@ -2581,11 +2584,19 @@ class Guard:
         recorded_root = (scope.get("cgroup") or {}).get("scope_root") if isinstance(scope.get("cgroup"), dict) else None
         evidence["scope_root"] = dict(recorded_root) if isinstance(recorded_root, dict) else None
         where = f"the {'job' if cg.get('root') == 'job' else 'launcher'}'s cgroup {cg.get('dir')}"
+        if cg.get("complete") and cg.get("live"):
+            evidence.update(basis="cgroup", live=cg["live"],
+                            detail=f"{len(cg['live'])} process(es) in {where} started since the launch")
+            return "live", evidence
+        unresolved = [r for r in recorded if r["now"] in ("unreadable", "unverifiable")]
+        if unresolved:                          # CDX-051: it may live outside the subtree just read
+            seen = ", ".join(f"{r['pid']} {r['now']}" + (f" ({r['error']})" if r.get("error") else "")
+                             for r in unresolved)
+            evidence.update(basis="recorded_unresolved",
+                            detail=f"recorded process(es) {seen}: neither alive nor gone can be established, and "
+                                   f"{where} need not hold them, so its listing is no proof of cleanup (HF-058(2))")
+            return "unknown", evidence
         if cg.get("complete"):
-            if cg.get("live"):
-                evidence.update(basis="cgroup", live=cg["live"],
-                                detail=f"{len(cg['live'])} process(es) in {where} started since the launch")
-                return "live", evidence
             evidence.update(basis="cgroup_empty", detail=f"{where} holds no process started since the launch, other "
                                                          "than the launcher and its ancestors")
             return "stopped", evidence
