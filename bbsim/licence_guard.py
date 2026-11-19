@@ -1021,6 +1021,19 @@ class ProcScopeObserver:
     def process(self, pid: int) -> dict | None:
         return self.stat(pid)
 
+    def environ_value(self, pid: int, name: str) -> str | None:
+        """``name``'s value in ``<proc>/<pid>/environ``, the environment the process started with (HF-060). None when
+        the file cannot be read (no such process, another user's) or does not hold ``name``."""
+        try:
+            data = (self.proc_root / str(pid) / "environ").read_bytes()
+        except OSError:
+            return None
+        key = name.encode() + b"="
+        for entry in data.split(b"\0"):
+            if entry.startswith(key):
+                return entry[len(key):].decode(errors="replace")
+        return None
+
     def _pids(self) -> list[int]:
         return sorted(int(name) for name in os.listdir(self.proc_root) if name.isdigit())
 

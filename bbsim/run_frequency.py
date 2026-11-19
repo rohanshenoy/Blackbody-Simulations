@@ -332,14 +332,15 @@ def check_open_project(hfss: Any, job_project: Path) -> dict[str, int | None]:
 
 @contextmanager
 def open_session(job_project: Path, design: str, version: str, dirs: JobDirs, temp: tempdir.TempSettings,
-                 launch_timeout_s: float) -> Iterator[OpenSession]:
+                 launch_timeout_s: float, *, cores: int | None) -> Iterator[OpenSession]:
     """The run's one AEDT session (HF-057): in env mode TMPDIR and TMP are exported first; the session starts with
     the launch timeout; the open project is checked to be the job's copy; AEDT's temp directory is recorded and, in
-    task mode, pointed at the job and restored on the way out, however the block ends."""
+    task mode, pointed at the job and restored on the way out, however the block ends. ``cores`` is the solve's, which
+    ansysedt takes through ``ANSYSEM_TASKS_PER_NODE``; None for a session that solves nothing (HF-060)."""
     from bbsim.session import aedt_session
 
     with tempdir.exported_env(temp, dirs.root):
-        with aedt_session(job_project, design, version, launch_timeout_s=launch_timeout_s) as hfss:
+        with aedt_session(job_project, design, version, launch_timeout_s=launch_timeout_s, cores=cores) as hfss:
             aedt = check_open_project(hfss, job_project)
             with tempdir.around_session(hfss, temp, dirs.root) as record:
                 yield OpenSession(hfss=hfss, aedt=aedt, aedt_temp=record,
@@ -454,7 +455,7 @@ def run_job(cfg: RunConfig, dirs: JobDirs, job_id: str, reference: dict | None =
     temp = tempdir.TempSettings() if aedt_temp is None else aedt_temp
     staged = stage_project(cfg, dirs, require_record=plan_record is not None)
     with open_session(staged.job_project, cfg.project.design, cfg.project.aedt_version, dirs, temp,
-                      launch_timeout_s) as session:
+                      launch_timeout_s, cores=cfg.solver.cores) as session:
         hfss = session.hfss
         if cfg.output.schema == 2:
             # A stale or unreadable version would stop the run after its licensed solve; it costs seconds here.
@@ -1210,7 +1211,7 @@ def run_from_solved(source: SourceJob, dirs: JobDirs, job_id: str, reference: di
     reexport = {"source_job": str(source.job_dir), "source_manifest_sha256": source.manifest_sha256,
                 "tool": REEXPORT_TOOL, "git_commit": environment.commit}
     with open_session(staged.job_project, source.manifest["project"]["run_design"], cfg.project.aedt_version, dirs,
-                      temp, launch_timeout_s) as session:
+                      temp, launch_timeout_s, cores=None) as session:     # no solve here (HF-060)
         _check_versions_for_reference(reference, aedt_versions(session.hfss))
         solved = prepare_from_solved(source, dirs, job_id, session.hfss, staged)
         return extract_and_write(cfg, dirs, job_id, session.hfss, solved, t_start, reference, reexport,

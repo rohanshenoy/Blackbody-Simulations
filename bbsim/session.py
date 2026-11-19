@@ -19,6 +19,9 @@ log = logging.getLogger(__name__)
 ESSENTIAL_KWARGS = ("project", "version", "non_graphical", "new_desktop")
 # PyAEDT 1.7.0's own default for settings.desktop_launch_timeout (generic/settings.py); cold starts took 43 to 77 s
 DEFAULT_LAUNCH_TIMEOUT_S = 120.0
+# An ansysedt inside a Slurm job is an interactive scheduler job: it takes its cores from this variable, else from
+# SLURM_TASKS_PER_NODE, which is 1 under --ntasks=1, whatever PyAEDT asks of the solve (HF-060)
+TASKS_PER_NODE_ENV = "ANSYSEM_TASKS_PER_NODE"
 
 
 def launch_timeout_setting(launch_timeout_s: Any) -> int:
@@ -28,6 +31,15 @@ def launch_timeout_setting(launch_timeout_s: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         raise ValueError(f"launch_timeout_s must be a finite number of seconds above 0, got {value!r}")
     return math.ceil(value)
+
+
+def cores_setting(cores: Any) -> int | None:
+    """``cores`` for ``ANSYSEM_TASKS_PER_NODE``: None, or an int of at least 1; a bool is not a count (HF-060)."""
+    if cores is None:
+        return None
+    if isinstance(cores, bool) or not isinstance(cores, int) or cores < 1:
+        raise ValueError(f"cores must be an int of at least 1, or None, got {cores!r}")
+    return cores
 
 
 def require_essential_kwargs(callable_obj: Any, extra: tuple[str, ...] = ()) -> None:
@@ -60,7 +72,8 @@ def supported_kwargs(callable_obj: Any, wanted: dict[str, Any]) -> tuple[dict[st
 @contextmanager
 def aedt_session(project_path: Path | None, design: str | None, version: str = "2025.2",
                  non_graphical: bool = True, *, cleanup_wait_s: float = 120.0,
-                 scope_observer: Any = None, launch_timeout_s: float = DEFAULT_LAUNCH_TIMEOUT_S) -> Iterator[Any]:
+                 scope_observer: Any = None, launch_timeout_s: float = DEFAULT_LAUNCH_TIMEOUT_S,
+                 cores: int | None = None) -> Iterator[Any]:
     """Start a new headless AEDT desktop under a launch lease, open ``project_path``, and release everything on exit.
 
     ``project_path=None`` starts with a new empty project (used by the smoke test).
@@ -79,6 +92,14 @@ def aedt_session(project_path: Path | None, design: str | None, version: str = "
     ``launch_timeout_s`` becomes PyAEDT's ``settings.desktop_launch_timeout`` before ``Hfss()`` (HF-057); a value that
     is not a finite number above 0 is refused before the lease.
 
+    ``cores`` (HF-060): an int of at least 1 sets ``ANSYSEM_TASKS_PER_NODE`` to it in this process's environment just
+    before ``Hfss()``, which PyAEDT 1.7.0 starts ansysedt with (``subprocess.Popen`` with no ``env=``); Ansys's own
+    override for an interactive scheduler job. The lease identity records it, and once ``Hfss()`` has returned one line
+    logs the value the desktop's ``/proc/<pid>/environ`` holds. The previous value is put back, or the variable
+    removed, when the session ends, a stop included (pure Python, no AEDT call). None leaves the environment as it is;
+    a bool, a non-int or a value below 1 is refused before the lease. The Slurm request, the guard's cores rule and the
+    launch scope are unchanged.
+
     A stop (``bbsim.stop``, HF-059). The stage is marked ``launch`` before ``Hfss()``, and the stop's ``deadline`` (the
     live callable) is the guard's. Once a stop is recorded no session starts: ``SystemExit`` with the stop's code
     before the lease. A stop recorded in the constructor, the body or ``release_desktop`` takes the stop's way out:
@@ -95,6 +116,7 @@ def aedt_session(project_path: Path | None, design: str | None, version: str = "
     call PyAEDT makes on purpose in a ``finally`` of its own (``Desktop.active_design``) still runs, one call wide.
     """
     launch_timeout = launch_timeout_setting(launch_timeout_s)
+    cores = cores_setting(cores)
     if stop.current() is not None:
         log.warning("stop: %s recorded; no AEDT session starts (project %s, design %s)", stop.current().signal,
                     project_path, design)
@@ -107,8 +129,11 @@ def aedt_session(project_path: Path | None, design: str | None, version: str = "
     identity = {"tool": "bbsim.session.aedt_session",
                 "project": str(project_path) if project_path is not None else None,
                 "design": design, "version": version, "non_graphical": bool(non_graphical)}
+    if cores is not None:
+        identity["ansysem_tasks_per_node"] = str(cores)
     held: list[licence_guard.LaunchLease] = []
     removers: list = []
+    saved_tasks: list[str | None] = []      # the variable's value before the session set it (HF-060)
     try:
         with licence_guard.launch_lease_from_env(identity, cleanup_wait_s=cleanup_wait_s, observer=scope_observer,
                                                  deadline=stop.deadline) as lease:
@@ -152,6 +177,9 @@ def aedt_session(project_path: Path | None, design: str | None, version: str = "
                 log.info("Starting AEDT %s non_graphical=%s project=%s design=%s under launch lease %s (launch timeout "
                          "%d s)", version, non_graphical, project_path, design, lease, launch_timeout)
                 stop.mark_stage("launch")
+                if cores is not None:
+                    saved_tasks.append(os.environ.get(TASKS_PER_NODE_ENV))    # kept before it is replaced
+                    os.environ[TASKS_PER_NODE_ENV] = str(cores)
                 try:
                     hfss = Hfss(**kwargs)
                 except BaseException as exc:
@@ -159,6 +187,8 @@ def aedt_session(project_path: Path | None, design: str | None, version: str = "
                         _note(lease, "constructor_raised", error=f"{type(exc).__name__}: {exc}")
                     raise
                 stop.check()                        # a stop swallowed inside the constructor ends the session here
+                if cores is not None:
+                    _log_desktop_tasks(lease, hfss, cores)
                 _record_processes(lease, hfss)
                 yield hfss
             finally:
@@ -177,6 +207,7 @@ def aedt_session(project_path: Path | None, design: str | None, version: str = "
                         held[0], report["outcome"], report["reason"])
         raise SystemExit(stop.exit_code()) from exc
     finally:
+        _put_back_tasks(saved_tasks)            # first: the way out is still open, or a stop is recorded
         for remove in removers:
             remove()
         stop.end_way_out()
@@ -229,6 +260,31 @@ def _stop_launch_scope(lease: licence_guard.LaunchLease) -> None:
     if current is not None:
         current.report = report
     lease.settled = True
+
+
+def _put_back_tasks(saved: list[str | None]) -> None:
+    """``ANSYSEM_TASKS_PER_NODE`` as it was before the session set it: its earlier value, or removed (HF-060)."""
+    if not saved:
+        return
+    previous = saved.pop()
+    if previous is None:
+        os.environ.pop(TASKS_PER_NODE_ENV, None)
+    else:
+        os.environ[TASKS_PER_NODE_ENV] = previous
+
+
+def _log_desktop_tasks(lease: licence_guard.LaunchLease, hfss: Any, cores: int) -> None:
+    """One line: the cores set for ansysedt and the value its ``/proc/<pid>/environ`` holds, the evidence that the
+    variable reached it (HF-060). Read on the normal path only, never under a stop; it cannot fail the session."""
+    pid, seen = None, None
+    try:
+        pid = getattr(getattr(hfss, "desktop_class", None), "aedt_process_id", None)
+        if not isinstance(pid, bool) and isinstance(pid, int) and pid > 0:
+            seen = lease.guard.observer.environ_value(pid, TASKS_PER_NODE_ENV)
+    except Exception:  # noqa: BLE001 - evidence only: unreadable is logged as such
+        seen = None
+    log.info("%s=%d set for ansysedt; the desktop %s sees %s", TASKS_PER_NODE_ENV, cores, pid,
+             "unreadable" if seen is None else seen)
 
 
 def _quiesce_pyaedt() -> None:

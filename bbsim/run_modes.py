@@ -382,7 +382,7 @@ def _build_and_solve(cfg: ModesConfig, dirs: JobDirs, project: Path, temp: tempd
     stage = "session"
     try:
         with open_session(project, cfg.design, cfg.spec.project.aedt_version, dirs, temp,
-                          launch_timeout_s) as session:
+                          launch_timeout_s, cores=cfg.solver.cores) as session:
             record["launches"] += 1
             record["aedt"], record["aedt_temp"] = session.aedt, session.aedt_temp   # restore completes the latter
             try:
