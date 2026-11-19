@@ -17,6 +17,11 @@ directory's inode, its ctime and the owner's nonce, so a lock written or replace
 owner, logs the assertion and the observation, and only then moves the lock to ``<root>/lock-evidence/`` with a
 ``recovery.json``. It never touches a reservation or a lease. Normal release removes only its own lock instance.
 
+A run's stop (HF-059) has a deadline (``bbsim.stop.deadline``, passed to ``Guard`` and ``launch_lease_from_env`` as a
+plain callable; this module never imports ``bbsim.stop``). It is read again at every lock attempt: no locked section
+starts within ``LOCK_MARGIN_S`` of it (``LockWindowClosed``), and no lock wait or launch lease's settle goes past
+deadline − ``LOCK_MARGIN_S``. A settle cut that way neither releases nor retains its lease, which stays held.
+
 Reservations: ``<root>/reservations/<id>.json`` {id, kind, slots, cap, state, job_id, context, created_utc, events,
 sbatch_argv, throttle_target}, state ``pending`` (sbatch in flight, or a direct session's slot), ``bound`` (to a Slurm
 job id; an array's parent id), ``uncertain`` (sbatch's answer was ambiguous) or ``released``. Every record is written
@@ -149,6 +154,9 @@ SCHEDULER_TIMEOUT_S = 30.0
 # a lease that times out ends a task whose queue time is spent, or leaves its lease held (HF-057, OR-045).
 LOCK_TIMEOUT_S = 60.0
 IN_JOB_LOCK_TIMEOUT_S = 600.0
+# A run's stop (HF-059) has a deadline a few seconds short of Slurm's SIGKILL. No locked section starts within
+# LOCK_MARGIN_S of it, so a SIGKILL cannot land while this process holds the lock; equal to bbsim.stop's.
+LOCK_MARGIN_S = 5.0
 
 KINDS = ("array", "single", "reexport", "monitor", "assembly")
 ZERO_SLOT_KINDS = ("monitor", "assembly")
@@ -256,6 +264,11 @@ class GuardError(RuntimeError):
 
 class GuardRefused(GuardError):
     """Refused before anything was reserved or submitted (exit 2)."""
+
+
+class LockWindowClosed(GuardError):
+    """A stop's deadline is under ``LOCK_MARGIN_S`` away, so the guard lock is not taken and no locked section starts
+    (HF-059): nothing was recorded, released or retained by the call that raised it."""
 
 
 class LeaseRefused(GuardRefused):
@@ -1382,11 +1395,20 @@ class _Reconciled:
     queued: int                             # our counted slots that may still start and hold no lease yet (OR-045)
 
 
+def _no_deadline() -> None:
+    """The deadline of a guard outside a run's stop: none."""
+    return None
+
+
 class Guard:
     """The shared admission in ``root`` (resolved once), with its scheduler and this host's launch-scope observer."""
 
     def __init__(self, root: str | os.PathLike, scheduler: Scheduler, *, lock_timeout_s: float = LOCK_TIMEOUT_S,
-                 clock: Callable[[], float] = time.time, observer: Any = None, licences: LicenceServer | None = None):
+                 clock: Callable[[], float] = time.time, observer: Any = None, licences: LicenceServer | None = None,
+                 deadline: Callable[[], float | None] | None = None):
+        if deadline is not None and not callable(deadline):
+            raise GuardRefused(f"deadline must be a callable returning a time.monotonic() deadline or None, got "
+                               f"{deadline!r}")
         try:
             resolved = Path(root).resolve(strict=True)
         except (OSError, RuntimeError) as exc:
@@ -1406,6 +1428,9 @@ class Guard:
         self.licences = licences
         self.lock_timeout_s = float(lock_timeout_s)
         self.clock = clock
+        # A run's stop deadline (bbsim.stop.deadline in a job; time.monotonic, None without a stop), read again at every
+        # lock attempt and settle poll, so that a later signal's tightening reaches the wait under way (HF-059).
+        self.deadline: Callable[[], float | None] = deadline if deadline is not None else _no_deadline
         self.last_reservation_id: str | None = None
         self.last_path_script: PathScript | None = None
         self._depth = 0
@@ -1454,9 +1479,32 @@ class Guard:
             self._depth, self._nonce = 0, None
             self._release(nonce)
 
+    def lock_window_s(self) -> float | None:
+        """Seconds left in which a locked section may still start: a stop's deadline less ``LOCK_MARGIN_S`` less now,
+        negative once the window has closed, or None without a stop (HF-059)."""
+        stop_at = self.deadline()
+        if stop_at is None:
+            return None
+        return float(stop_at) - LOCK_MARGIN_S - time.monotonic()
+
+    def _open_window(self, since: float) -> float | None:
+        """``lock_window_s``, or ``LockWindowClosed`` once it is negative (``since``: when this wait began)."""
+        left = self.lock_window_s()
+        if left is not None and left < 0:
+            raise LockWindowClosed(f"a stop's deadline is {left + LOCK_MARGIN_S:.1f} s away, under the "
+                                   f"{LOCK_MARGIN_S:g} s within which no locked section starts (HF-059): the guard "
+                                   f"lock {self._lock} is not taken (after {time.monotonic() - since:.1f} s of "
+                                   "waiting)")
+        return left
+
     def _acquire(self) -> str:
-        deadline = time.monotonic() + self.lock_timeout_s
+        """Make the lock directory and write its owner record; the nonce. Contention is retried every ``LOCK_POLL_S``
+        for ``lock_timeout_s``. A stop's deadline is read again at every attempt: with under ``LOCK_MARGIN_S`` left no
+        attempt is made (``LockWindowClosed``), and no wait goes past deadline − ``LOCK_MARGIN_S`` (HF-059)."""
+        start = time.monotonic()
+        limit = start + self.lock_timeout_s
         while True:
+            self._open_window(start)
             try:
                 os.mkdir(self._lock)
                 break
@@ -1464,9 +1512,13 @@ class Guard:
                 pass
             except OSError as exc:
                 raise GuardRefused(f"cannot create the guard lock {self._lock}: {exc}") from exc
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= limit:
                 raise GuardRefused(self._lock_timeout_message(self.lock_info()))
-            time.sleep(LOCK_POLL_S)
+            pause = LOCK_POLL_S
+            left = self._open_window(start)
+            if left is not None:
+                pause = min(pause, left)
+            time.sleep(pause)
         nonce = secrets.token_hex(16)
         try:
             _write_json_atomic(self._lock / _OWNER, {"nonce": nonce, "utc": self._now(), **_owner_identity()})
@@ -2544,13 +2596,16 @@ def check_job_guard(*, kinds: Sequence[str] | None = None, env: Mapping[str, str
 
 
 class LaunchLease(str):
-    """A launch lease's id (a ``str``) with the ``Guard`` that holds it."""
+    """A launch lease's id (a ``str``) with the ``Guard`` that holds it. ``settled`` is set True by whatever has
+    already settled the lease (a stop's own release), so that ``launch_lease_from_env`` does not settle it again."""
 
     guard: Guard
+    settled: bool = False
 
     def __new__(cls, lease_id: str, guard: Guard) -> LaunchLease:
         obj = super().__new__(cls, lease_id)
         obj.guard = guard
+        obj.settled = False
         return obj
 
 
@@ -2562,30 +2617,34 @@ def _check_wait(value: Any, what: str = "cleanup_wait_s") -> float:
 
 @contextmanager
 def launch_lease_from_env(identity: dict, *, cleanup_wait_s: float = CLEANUP_WAIT_S, observer: Any = None,
-                          scheduler: Scheduler | None = None) -> Iterator[LaunchLease]:
+                          scheduler: Scheduler | None = None,
+                          deadline: Callable[[], float | None] | None = None) -> Iterator[LaunchLease]:
     """A launch lease from the job's guard (``GUARD_ENV``, required; ``RESERVATION_ENV``, optional): ``GuardError``
     before anything when the guard is unset, unreachable or not the shared one, or the reservation is not this job's.
 
     On exit, whatever happened inside, ``settle_lease`` polls the lease's scope every ``CLEANUP_POLL_S`` for up to
     ``cleanup_wait_s`` and releases it on ``stopped``, or keeps it held and logs what it saw (HF-058(2)). A failure to
-    settle leaves the lease held and is logged, never raised over the body's own exception. Every lock this lease's
-    guard takes waits up to ``IN_JOB_LOCK_TIMEOUT_S``, since a concurrent submission can hold it longer than the
-    operator's ``LOCK_TIMEOUT_S``.
+    settle leaves the lease held and is logged, never raised over the body's own exception. A lease the body marked
+    ``settled`` (a stop that released or kept it itself) is not settled again. Every lock this lease's guard takes
+    waits up to ``IN_JOB_LOCK_TIMEOUT_S``, since a concurrent submission can hold it longer than the operator's
+    ``LOCK_TIMEOUT_S``. ``deadline`` (``bbsim.stop.deadline`` in a run) is the guard's: a stop's deadline ends every
+    lock wait and the settle by deadline − ``LOCK_MARGIN_S`` (HF-059).
     """
     wait = _check_wait(cleanup_wait_s)
     found = check_job_guard()
     guard = Guard(found["root"], scheduler if scheduler is not None else SlurmScheduler(),
-                  lock_timeout_s=IN_JOB_LOCK_TIMEOUT_S, observer=observer)
+                  lock_timeout_s=IN_JOB_LOCK_TIMEOUT_S, observer=observer, deadline=deadline)
     lease = LaunchLease(guard.acquire_lease(reservation_id=found["reservation"], identity=identity), guard)
     try:
         yield lease
     finally:
-        try:
-            settle_lease(guard, lease, wait_s=wait)
-        except Exception as exc:                # noqa: BLE001 - the lease stays held; never mask the body's error
-            log.error("launch lease %s could not be settled (%s: %s); it stays held until python -m "
-                      "bbsim.licence_guard --root %s release %s --confirm-cleanup REASON after scope-check on its host",
-                      lease, type(exc).__name__, exc, guard.root, lease)
+        if not lease.settled:
+            try:
+                settle_lease(guard, lease, wait_s=wait)
+            except Exception as exc:            # noqa: BLE001 - the lease stays held; never mask the body's error
+                log.error("launch lease %s could not be settled (%s: %s); it stays held until python -m "
+                          "bbsim.licence_guard --root %s release %s --confirm-cleanup REASON after scope-check on its "
+                          "host", lease, type(exc).__name__, exc, guard.root, lease)
 
 
 def describe_evidence(evidence: Mapping[str, Any] | None) -> str:
@@ -2610,23 +2669,44 @@ def describe_evidence(evidence: Mapping[str, Any] | None) -> str:
 def settle_lease(guard: Guard, lease_id: str, *, wait_s: float, poll_s: float | None = None) -> bool:
     """After ``release_desktop``: poll ``cleanup_status`` every ``poll_s`` (``CLEANUP_POLL_S``) for up to ``wait_s``
     and release the lease on ``stopped``, recording ``cleanup_waited_s``; otherwise keep it held, record the wait and
-    log the scope seen (R-j, HF-058(2)). True if released."""
+    log the scope seen (R-j, HF-058(2)). True if released.
+
+    A stop's deadline (the guard's ``deadline``) ends the wait by deadline − ``LOCK_MARGIN_S``. After that no locked
+    section starts, so the lease is neither released nor retained: it stays held as it is, and the log names the
+    bridge README's L-1 and L-2, which release it (HF-059, HF-058(2))."""
     wait = _check_wait(wait_s, "wait_s")
     poll = CLEANUP_POLL_S if poll_s is None else _check_wait(poll_s, "poll_s")
     start = time.monotonic()
     status = "unknown"
-    while True:
-        status = guard.cleanup_status(lease_id)
-        if status == "stopped" and guard.release_lease(lease_id,
-                                                       cleanup_waited_s=round(time.monotonic() - start, 3)):
-            log.info("launch lease %s released: its launch scope stopped", lease_id)
-            return True
-        elapsed = time.monotonic() - start
-        if elapsed >= wait:
-            break
-        time.sleep(max(0.0, min(poll, wait - elapsed)))
-    waited = round(time.monotonic() - start, 3)
-    guard.retain_lease(lease_id, cleanup_waited_s=waited)
+    try:
+        while True:
+            status = guard.cleanup_status(lease_id)
+            if status == "stopped" and guard.release_lease(lease_id,
+                                                           cleanup_waited_s=round(time.monotonic() - start, 3)):
+                log.info("launch lease %s released: its launch scope stopped", lease_id)
+                return True
+            elapsed = time.monotonic() - start
+            if elapsed >= wait:
+                break
+            pause = min(poll, wait - elapsed)
+            left = guard.lock_window_s()
+            if left is not None:                # the next locked call, at the window's end, is refused
+                pause = min(pause, left)
+            time.sleep(max(0.0, pause))
+        waited = round(time.monotonic() - start, 3)
+        guard.retain_lease(lease_id, cleanup_waited_s=waited)
+    except LockWindowClosed as exc:
+        try:
+            rec = guard.lease(lease_id)
+        except GuardError:
+            rec = {}
+        host = (rec.get("scope") or {}).get("host") if isinstance(rec.get("scope"), dict) else None
+        log.warning("launch lease %s kept held after %.1f s, neither released nor retained (state %s, cleanup %s): %s. "
+                    "It holds its solve slot until the bridge README's L-1 (scope_check.sbatch on host %s) shows "
+                    "SCOPE EMPTY and its L-2 releases it: python -m bbsim.licence_guard --root %s scope-check %s on "
+                    "that host, then release %s --confirm-cleanup REASON", lease_id, time.monotonic() - start,
+                    rec.get("state"), rec.get("cleanup", status), exc, host, guard.root, lease_id, lease_id)
+        return False
     rec = guard.lease(lease_id)
     host = (rec.get("scope") or {}).get("host") if isinstance(rec.get("scope"), dict) else None
     log.warning("launch lease %s retained after %.1f s: cleanup %s (%s). It holds its solve slot until its scope is "
