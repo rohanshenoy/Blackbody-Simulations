@@ -521,22 +521,22 @@ def _quiet_inventory(project_dir: Path, tops: tuple[str, str], *, quiet_s: float
                      clock: Callable[[], float], sleep: Callable[[float], None]) -> tuple[dict[str, Entry], float, int]:
     """B2: walk the ``.aedt`` and its results every ``interval_s`` until the inventory has stayed unchanged for
     ``quiet_s`` (restarted by each change seen), on the monotonic ``clock``; refuse when that has not happened by
-    ``wait_s``. Every wait is logged. Returns (the quiet inventory, the seconds waited, the walks made)."""
+    ``wait_s``. Every wait is logged. Returns (the quiet inventory, the seconds waited, the walks made).
+
+    Quiet is never declared from one walk: the span runs from the end of the walk that set the inventory (the first,
+    or the last that saw a change) to the start of the latest walk that agreed with it, so a slow walk adds nothing
+    of its own duration, and at least two walks are compared."""
     log.info("checkpoint: waiting until %s and %s in %s are quiet for %g s (a walk every %g s, at most %g s)",
              tops[0], tops[1], project_dir, quiet_s, interval_s, wait_s)
     start = clock()
     inventory = _source_walk(project_dir, tops, "B2")
-    walks, since = 1, start
+    walks, since = 1, clock()
     while True:
-        now = clock()
-        if now - since >= quiet_s:
-            log.info("checkpoint: %s quiet for %.1f s after %.1f s of waiting (%d walks)", project_dir, now - since,
-                     now - start, walks)
-            return inventory, now - start, walks
-        if now - start >= wait_s:
+        if clock() - start >= wait_s:
             raise CheckpointError("B2", f"{project_dir} was not quiet for {quiet_s:g} s within {wait_s:g} s "
                                         f"({walks} walks); the solve and its results are kept")
         sleep(interval_s)
+        begin = clock()
         current = _source_walk(project_dir, tops, "B2")
         walks += 1
         changes = _source_changes(inventory, current)
@@ -545,6 +545,12 @@ def _quiet_inventory(project_dir: Path, tops: tuple[str, str], *, quiet_s: float
             log.info("checkpoint: %s changed at +%.1f s (%s); the %g s quiet interval restarts", project_dir,
                      since - start, _summary(changes), quiet_s)
             inventory = current
+            continue
+        if begin - since >= quiet_s:
+            waited = clock() - start
+            log.info("checkpoint: %s quiet for %.1f s after %.1f s of waiting (%d walks)", project_dir,
+                     begin - since, waited, walks)
+            return inventory, waited, walks
 
 
 def _read_back(checkpoint: Path, inventory: Mapping[str, Entry], copied: Mapping[str, tuple[int, str]]) -> None:
@@ -910,8 +916,9 @@ def read_source_evidence(job_root: str | os.PathLike) -> SourceEvidence:
     """A source job's receipt and seal, each read once beneath the job directory without following a link, for
     either recovery route, as its first step (OR-058): the receipt of schema ``SCHEMA`` naming ``SEAL_NAME``; the
     seal well formed and binding the receipt's exact sha256; and, when the job holds ``stopped.json``, a stop not
-    recorded in stage ``checkpoint`` (such a source is never a trusted recovery, whatever its seal says: the stop may
-    have landed anywhere in the barrier). An unreadable ``stopped.json`` refuses as well. Reads only the job
+    recorded in stage ``checkpoint`` and not one that interrupted it (a way-out stop whose ``interrupted_stage`` is
+    ``checkpoint``): such a source is never a trusted recovery, whatever its seal says, since the stop may have landed
+    anywhere in the barrier. An unreadable ``stopped.json`` refuses as well. Reads only the job
     directory's three files: never ``<job>/project/`` and not the checkpoint (``verify_tree`` or ``verify_source``).
     Writes nothing. Raises ``RecoveryRefused``."""
     job = Path(job_root)
@@ -963,6 +970,11 @@ def read_source_evidence(job_root: str | os.PathLike) -> SourceEvidence:
                 raise RecoveryRefused(f"{job} was stopped in stage {CHECKPOINT_STAGE} ({STOPPED_NAME}): its "
                                       "checkpoint is not a trusted recovery source, whatever its seal says; the "
                                       "evidence is kept")
+            if stopped.get("interrupted_stage") == CHECKPOINT_STAGE:
+                raise RecoveryRefused(f"{job} was stopped in stage {stopped.get('stage')} while the "
+                                      f"{CHECKPOINT_STAGE} was under way ({STOPPED_NAME}, interrupted_stage "
+                                      f"{CHECKPOINT_STAGE}): it is not a trusted recovery source, whatever its seal "
+                                      "says (failing closed); the evidence is kept")
     finally:
         os.close(jfd)
     return SourceEvidence(job_root=job, receipt_bytes=receipt_bytes, receipt_sha256=receipt_sha, receipt=receipt,
@@ -1030,9 +1042,10 @@ def source_lease_problems(receipt: Mapping[str, Any], guard_root: str | os.PathL
     (``launch_scope``: {began_utc, launcher, boot_id}, as ``launch_scope_identity`` gives it); and the solving project
     and design, the lease's identity (and its scope's) against ``project.job_copy`` and ``project.base_design``,
     compared as recorded strings, so a source directory renamed since its solve still matches and nothing on disk is
-    touched. For a plan run, ``start`` (the original ``start.json``) must agree with the receipt on the host, the
-    Slurm job, the job id and root, and the plan. Missing, unreadable, inconsistent or still-held evidence is a
-    problem. The check never releases or changes a lease, and writes nothing (HF-058(2))."""
+    touched. For a plan run (a receipt whose ``plan`` is set), ``start`` (the original ``start.json``) must be given
+    and agree with the receipt on the host, the Slurm job, the job id and root, and the plan; a config run's receipt
+    (``plan`` null) needs none. Missing, unreadable, inconsistent or still-held evidence is a problem. The check never
+    releases or changes a lease, and writes nothing (HF-058(2))."""
     from bbsim import licence_guard     # lazy: the assembler's --verify path stays standard library only
 
     lease_id = _field(receipt, "lease")
@@ -1073,6 +1086,13 @@ def source_lease_problems(receipt: Mapping[str, Any], guard_root: str | os.PathL
         same(f"design ({where})", _field(receipt, "project", "base_design"), _field(identity, "design"))
     if not isinstance(_field(receipt, "project", "job_copy"), str):
         problems.append("the solve record's project path is not a string")
+    plan = _field(receipt, "plan")
+    if plan is _MISSING:
+        problems.append("the solve record has no plan field, so whether its start.json must be checked cannot be "
+                        "told")
+    elif plan is not None and start is None:
+        problems.append("the solve record is a plan run's, whose lease is checked against its start.json, and no "
+                        "start.json was given")
     if start is not None:
         def agree(what: str, recorded: Any, started: Any) -> None:
             if recorded is _MISSING or started is _MISSING or recorded != started:

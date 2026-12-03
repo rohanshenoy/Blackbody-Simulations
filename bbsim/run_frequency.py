@@ -1766,7 +1766,11 @@ def _judge(task: TaskContext, dirs: JobDirs, manifest: Path) -> int:
         log.error("job failed: the solve and export completed but the array_run report was not written (%s), so "
                   "there is no %s", result.report_error, DONE_NAME)
         return 1
+    evidence_durable = False
     if result.passed:
+        # A passed task's checkpoint is deleted only once its pass is durable (OR-058): the evidence the check named is
+        # fsynced before done.json is written. A failed sync only keeps the checkpoint; the verdict is unchanged.
+        evidence_durable = _sync_pass_evidence(task, dirs, manifest, Path(result.report))
         # A passing task's way out begins before its done.json is written (HF-059): from here a first stop is recorded
         # in stopped.json and never raised, so the exit 0 and the PASS line stand beside the passing done.json. A
         # failing done.json opens no window, and nothing later closes this one.
@@ -1777,7 +1781,8 @@ def _judge(task: TaskContext, dirs: JobDirs, manifest: Path) -> int:
         log.error("job failed: %s could not be written (%s); the report %s stands", DONE_NAME, exc, result.report)
         return 1
     if result.passed:
-        _delete_checkpoint_after_pass(task, dirs, manifest, Path(result.report))
+        if evidence_durable:
+            _delete_checkpoint_after_pass(dirs)
         log.info("done; manifest at %s", manifest)
         return 0
     log.error("completed; acceptance FAIL (%s); manifest at %s", ", ".join(c.name for c in result.failures) or
@@ -1785,40 +1790,54 @@ def _judge(task: TaskContext, dirs: JobDirs, manifest: Path) -> int:
     return 1
 
 
-def _delete_checkpoint_after_pass(task: TaskContext, dirs: JobDirs, manifest: Path, report: Path) -> None:
-    """A passed array task's checkpoint, deleted (OR-058, OR-055). Runs inside the way out ``_judge`` opened before the
-    passing ``done.json`` was written, and changes no verdict: ``_judge`` returns 0 whatever happens here.
-
-    First the pass is made durable, since its writers replace files without an fsync: the ``array_run`` report, the
-    manifest and the sidecar it judged, and ``done.json``, each fsynced, then their directory. A failed sync, or a stop
-    already recorded (in a session's way out, or since this window opened), keeps the checkpoint and its seal. Then
-    the stage is marked and ``solve_record.delete_checkpoint`` removes the seal, then the copy; a stop or a failure
-    there is logged by it with what it left. The run's session has exited by now: no AEDT session or launch lease is
-    started, and any unresolved launch lease stays held (HF-058(2))."""
+def _sync_pass_evidence(task: TaskContext, dirs: JobDirs, manifest: Path, report: Path) -> bool:
+    """For a passed array task with a checkpoint, fsync the evidence its check named, the ``array_run`` report, the
+    manifest and the sidecar (their writers replace files without an fsync), then their directory, before
+    ``done.json`` is written (OR-058). True when they are durable; False with no checkpoint (nothing is synced or
+    logged) or when a sync failed (logged; the checkpoint and its seal are kept). Never raises an Exception."""
     try:
         if not solve_record.checkpoint_present(dirs.root):
-            return
-        checkpoint = dirs.root / solve_record.CHECKPOINT_DIR
-        if (current := stop.current()) is not None:
-            log.warning("stop: %s was recorded before the checkpoint's delete; %s and %s are kept", current.signal,
-                        checkpoint, dirs.root / solve_record.SEAL_NAME)
-            return
+            return False
         sidecar = manifest.parent / dataset_record_name(task.cfg.project.dataset_id, task.cfg.solver.frequency_ghz)
+        solve_record.sync_files([report, manifest, sidecar])
+        return True
+    except Exception as exc:  # noqa: BLE001 - a failed sync only keeps the checkpoint (OR-058)
+        log.error("the pass evidence could not be synced before %s was written (%s); %s and %s are kept", DONE_NAME,
+                  exc, dirs.root / solve_record.CHECKPOINT_DIR, dirs.root / solve_record.SEAL_NAME)
+        return False
+
+
+def _delete_checkpoint_after_pass(dirs: JobDirs) -> None:
+    """A passed array task's checkpoint, deleted (OR-058, OR-055), once ``_sync_pass_evidence`` made its evidence
+    durable and the passing ``done.json`` is written. Runs inside the way out ``_judge`` opened before that write, and
+    changes no verdict: ``_judge`` returns 0 whatever happens here.
+
+    ``done.json`` is fsynced, then its directory. A failed sync, or a stop already recorded (in a session's way out,
+    or since this window opened), keeps the checkpoint and its seal. Then the stage is marked and
+    ``solve_record.delete_checkpoint`` removes the seal, then the copy; a stop or a failure there is logged by it with
+    what it left. The run's session has exited by now: no AEDT session or launch lease is started, and any unresolved
+    launch lease stays held (HF-058(2))."""
+    checkpoint, seal = dirs.root / solve_record.CHECKPOINT_DIR, dirs.root / solve_record.SEAL_NAME
+    try:
+        if (current := stop.current()) is not None:
+            log.warning("stop: %s was recorded before the checkpoint's delete; %s and %s are kept", current.signal,
+                        checkpoint, seal)
+            return
         try:
-            solve_record.sync_files([report, manifest, sidecar, dirs.root / DONE_NAME])
+            solve_record.sync_files([dirs.root / DONE_NAME])
         except OSError as exc:
-            log.error("the pass evidence could not be synced before the checkpoint's delete (%s); %s and %s are kept",
-                      exc, checkpoint, dirs.root / solve_record.SEAL_NAME)
+            log.error("%s could not be synced before the checkpoint's delete (%s); %s and %s are kept", DONE_NAME,
+                      exc, checkpoint, seal)
             return
         if (current := stop.current()) is not None:
             log.warning("stop: %s was recorded before the checkpoint's delete; %s and %s are kept", current.signal,
-                        checkpoint, dirs.root / solve_record.SEAL_NAME)
+                        checkpoint, seal)
             return
         stop.mark_stage(solve_record.DELETE_STAGE)
         solve_record.delete_checkpoint(dirs.root)
     except Exception:  # noqa: BLE001 - a failed delete changes no verdict (OR-058); the leftover is named
         log.exception("the checkpoint's delete failed; %s and %s may be left in place, and the task stays passed",
-                      dirs.root / solve_record.CHECKPOINT_DIR, dirs.root / solve_record.SEAL_NAME)
+                      checkpoint, seal)
 
 
 def _log_system_exit(what: str, exc: SystemExit) -> None:
