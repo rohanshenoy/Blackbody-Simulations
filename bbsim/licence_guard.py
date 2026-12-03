@@ -1670,6 +1670,13 @@ def _signals_blocked() -> _SignalBlock:
     return _SignalBlock()
 
 
+def hold_stop_signals() -> _SignalBlock:
+    """The guard's signal hold for a caller outside the guard: ``_signals_blocked``, with its main-thread recorder.
+    The runner holds TERM and USR1 across the solve's checked save and the publication of its solve record, so a stop
+    in between is taken at ``lift``, once both are durable or one has failed (HF-059, OR-058)."""
+    return _signals_blocked()
+
+
 @contextmanager
 def _signals_open() -> Iterator[None]:
     """For a wait between lock attempts: the signal state found before this thread's outermost block (its mask and,

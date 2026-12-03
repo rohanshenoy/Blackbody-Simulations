@@ -34,7 +34,7 @@ import secrets
 import stat
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -94,7 +94,11 @@ class RecoveryRefused(SolveRecordError):
 
 @dataclass(frozen=True)
 class Entry:
-    """One inventory entry as lstat or fstat gives it; ``kind`` is ``file``, ``dir`` or ``other``."""
+    """One inventory entry as lstat or fstat gives it; ``kind`` is ``file``, ``dir`` or ``other``.
+
+    ``atime_ns`` and ``mode`` are carried for the copy, which gives each copied file and directory its source's times
+    and permission bits as the legacy staging did (``shutil.copy2``); they take no part in comparing entries (a read
+    moves the access time, and a mode change moves ``ctime_ns``), and no seal binds them (OR-058)."""
 
     kind: str
     size: int
@@ -103,11 +107,14 @@ class Entry:
     dev: int
     ino: int
     nlink: int
+    atime_ns: int = field(default=0, compare=False)
+    mode: int = field(default=0, compare=False)
 
     @classmethod
     def of(cls, st: os.stat_result) -> Entry:
         kind = "dir" if stat.S_ISDIR(st.st_mode) else "file" if stat.S_ISREG(st.st_mode) else "other"
-        return cls(kind, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev, st.st_ino, st.st_nlink)
+        return cls(kind, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_dev, st.st_ino, st.st_nlink,
+                   st.st_atime_ns, stat.S_IMODE(st.st_mode))
 
 
 @dataclass(frozen=True)
@@ -387,7 +394,10 @@ def copy_tree(src: str | os.PathLike, dst: str | os.PathLike,
     inventory recorded: a directory its device and inode; a file all of its metadata (kind, size, times, device,
     inode, link count), checked on the open file before its first byte is read and again after its last, with
     exactly its recorded size read. Every destination entry is created new (``mkdir``, ``O_EXCL``), so nothing is
-    shared with the source or overwritten, and each file and directory written is fsynced, ``dst`` last.
+    shared with the source or overwritten, and each file and directory written is fsynced, ``dst`` last. Each copied
+    file, and each directory once its children are in, gets the access and modification times (to the nanosecond)
+    and the permission bits the inventory recorded for its source, through its own descriptor, as the legacy staging's
+    ``shutil.copy2`` did; ``dst`` itself keeps its own. The seal binds neither (OR-058).
 
     Each copied file's cached pages are then dropped where the platform can (``posix_fadvise(POSIX_FADV_DONTNEED)``,
     Linux), so a read-back asks the file system again; where it cannot (macOS), or where a client keeps its cache
@@ -434,6 +444,7 @@ def _copy_dir(sfd: int, dfd: int, prefix: str, inventory: Mapping[str, Entry], c
             made = os.open(name, _DIR_FLAGS, dir_fd=dfd)
             try:
                 _copy_dir(sub, made, rel, inventory, children, copied)
+                _keep_times_and_mode(made, entry)       # once its children are in (a read-only one stays fillable)
                 os.fsync(made)
             finally:
                 os.close(made)
@@ -462,6 +473,7 @@ def _copy_file(sfd: int, dfd: int, name: str, rel: str, entry: Entry) -> tuple[i
                 raise CopyError(f"{rel} changed while it was read ({_what_changed(entry, after)})")
             if n != entry.size:
                 raise CopyError(f"{rel}: {n} bytes read, {entry.size} recorded")
+            _keep_times_and_mode(dst, entry)
             os.fsync(dst)
             _drop_cache(dst)
         finally:
@@ -469,6 +481,13 @@ def _copy_file(sfd: int, dfd: int, name: str, rel: str, entry: Entry) -> tuple[i
     finally:
         os.close(src)
     return n, digest.hexdigest()
+
+
+def _keep_times_and_mode(fd: int, entry: Entry) -> None:
+    """The copied entry open at ``fd`` gets its source's access and modification times and permission bits, as the
+    inventory recorded them; through the descriptor, so no name is looked up and no link followed."""
+    os.utime(fd, ns=(entry.atime_ns, entry.mtime_ns))
+    os.fchmod(fd, entry.mode)
 
 
 def _structure_problems(found: Mapping[str, Entry], expected: Mapping[str, str]) -> list[str]:
@@ -517,37 +536,70 @@ def _source_walk(project_dir: Path, tops: tuple[str, str], step: str) -> dict[st
     return entries
 
 
+def _path_lines(before: Mapping[str, Entry], after: Mapping[str, Entry]) -> list[tuple[str, str, str]]:
+    """Every path added, removed or changed between two walks, as (path, verb, detail): an added entry's kind and size,
+    a removed one's former kind and size, a changed one's fields as ``_what_changed`` names them."""
+    lines = []
+    for rel in sorted(set(before) | set(after)):
+        old, new = before.get(rel), after.get(rel)
+        if old is None:
+            lines.append((rel, "added", f" ({new.kind}, {new.size} bytes)"))
+        elif new is None:
+            lines.append((rel, "removed", f" (was {old.kind}, {old.size} bytes)"))
+        elif old != new:
+            lines.append((rel, "changed", f": {_what_changed(old, new)}"))
+    return lines
+
+
+def _log_walk(number: int, utc: str, seconds: float, inventory: Mapping[str, Entry]) -> None:
+    files = [e for e in inventory.values() if e.kind == "file"]
+    log.info("checkpoint: walk %d at %s (+%.3f s since the barrier began): %d entries (%d files, %d directories), "
+             "%d bytes in files", number, utc, seconds, len(inventory), len(files),
+             sum(1 for e in inventory.values() if e.kind == "dir"), sum(e.size for e in files))
+
+
 def _quiet_inventory(project_dir: Path, tops: tuple[str, str], *, quiet_s: float, wait_s: float, interval_s: float,
-                     clock: Callable[[], float], sleep: Callable[[float], None]) -> tuple[dict[str, Entry], float, int]:
+                     clock: Callable[[], float], sleep: Callable[[float], None], began: float
+                     ) -> tuple[dict[str, Entry], float, int]:
     """B2: walk the ``.aedt`` and its results every ``interval_s`` until the inventory has stayed unchanged for
     ``quiet_s`` (restarted by each change seen), on the monotonic ``clock``; refuse when that has not happened by
-    ``wait_s``. Every wait is logged. Returns (the quiet inventory, the seconds waited, the walks made).
+    ``wait_s``. Returns (the quiet inventory, the seconds waited, the walks made).
 
     Quiet is never declared from one walk: the span runs from the end of the walk that set the inventory (the first,
     or the last that saw a change) to the start of the latest walk that agreed with it, so a slow walk adds nothing
-    of its own duration, and at least two walks are compared."""
+    of its own duration, and at least two walks are compared.
+
+    Every inventory taken is logged, the post-save measurement of the rounds that prove the barrier (OR-058): one line
+    per walk with its UTC time, the seconds since ``began`` (the barrier's start, ``make_checkpoint``'s, the one
+    origin of every time this wait logs and returns), its entry count and its byte total; then, for a walk that saw a
+    change, one line per path added, removed or changed since the walk before, naming the changed fields, with no
+    cap."""
     log.info("checkpoint: waiting until %s and %s in %s are quiet for %g s (a walk every %g s, at most %g s)",
              tops[0], tops[1], project_dir, quiet_s, interval_s, wait_s)
-    start = clock()
+    utc, first = _utc_now(), clock()
     inventory = _source_walk(project_dir, tops, "B2")
     walks, since = 1, clock()
+    _log_walk(walks, utc, first - began, inventory)
     while True:
-        if clock() - start >= wait_s:
+        if clock() - began >= wait_s:
             raise CheckpointError("B2", f"{project_dir} was not quiet for {quiet_s:g} s within {wait_s:g} s "
                                         f"({walks} walks); the solve and its results are kept")
         sleep(interval_s)
-        begin = clock()
+        utc, begin = _utc_now(), clock()
         current = _source_walk(project_dir, tops, "B2")
         walks += 1
-        changes = _source_changes(inventory, current)
+        _log_walk(walks, utc, begin - began, current)
+        changes = _path_lines(inventory, current)
         if changes:
+            for rel, verb, detail in changes:
+                log.info("checkpoint: walk %d: %s %s%s", walks, rel, verb, detail)
             since = clock()
             log.info("checkpoint: %s changed at +%.1f s (%s); the %g s quiet interval restarts", project_dir,
-                     since - start, _summary(changes), quiet_s)
+                     since - began, _summary(_source_changes(inventory, current)), quiet_s)
             inventory = current
             continue
         if begin - since >= quiet_s:
-            waited = clock() - start
+            waited = clock() - began
             log.info("checkpoint: %s quiet for %.1f s after %.1f s of waiting (%d walks)", project_dir,
                      begin - since, waited, walks)
             return inventory, waited, walks
@@ -731,7 +783,7 @@ def make_checkpoint(job_root: str | os.PathLike, job_project: str | os.PathLike,
     receipt_sha = hashlib.sha256(receipt_bytes).hexdigest()
 
     inventory, waited, walks = _quiet_inventory(project_dir, tops, quiet_s=quiet_s, wait_s=wait_s,
-                                                interval_s=interval_s, clock=clock, sleep=sleep)
+                                                interval_s=interval_s, clock=clock, sleep=sleep, began=start)
     checkpoint = job / CHECKPOINT_DIR
     files = sum(1 for e in inventory.values() if e.kind == "file")
     size = sum(e.size for e in inventory.values() if e.kind == "file")
@@ -773,9 +825,11 @@ def make_checkpoint(job_root: str | os.PathLike, job_project: str | os.PathLike,
         seal_sha = publish_bytes(job / SEAL_NAME, json_bytes(seal), on_published=on_sealed)
     except PublishError as exc:
         raise CheckpointError("B6", f"the seal was not published: {exc}") from exc
-    seconds = clock() - start
-    log.info("checkpoint ready: %s sealed by %s (sha256 %s; %d files, %d bytes; waited %.1f s, copied in %.1f s, "
-             "%.1f s in all)", checkpoint, job / SEAL_NAME, seal_sha, len(listed), total, waited, copy_s, seconds)
+    now = clock()
+    seconds = now - start
+    log.info("checkpoint ready: %s sealed by %s (sha256 %s; %d files, %d bytes; waited %.1f s for quiet, copied in "
+             "%.1f s, copied and sealed in %.1f s, %.1f s in all)", checkpoint, job / SEAL_NAME, seal_sha, len(listed),
+             total, waited, copy_s, now - copy_start, seconds)
     return Checkpoint(job_root=job, checkpoint=checkpoint, seal_path=job / SEAL_NAME, seal_sha256=seal_sha,
                       receipt_sha256=receipt_sha, inventory_sha256=seal["inventory_sha256"],
                       aedt_sha256=seal["aedt_sha256"], files=len(listed), bytes=total, waited_s=waited,

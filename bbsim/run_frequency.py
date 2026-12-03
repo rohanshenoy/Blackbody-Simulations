@@ -19,8 +19,14 @@ A stop (HF-059, HF-058(2)): for the length of ``main`` TERM and USR1 go through 
 stop names where it came. Whenever a stop is recorded, however the run ends (a stop in the way out of a run that
 finished included, with stage ``way out``; a passing plan task's way out begins before its ``done.json`` is written),
 ``<job>/stopped.json`` records it: {signal, utc, deliveries, stage, interrupted_stage, lease, outcome, evidence,
-seconds_used, aedt_temp_restore_skipped, exit_code}. It is never ``manifest.json``, which ``--from-solved`` takes for
-a finished job.
+seconds_used, aedt_temp_restore_skipped, exit_code, solve_record}, the last the run's published solve record {path,
+sha256} or null. It is never ``manifest.json``, which ``--from-solved`` takes for a finished job.
+
+The solve record (OR-058, HF-059): once the solve's variations are checked, TERM and USR1 are held across the solve's
+checked save and the publication of ``<job>/solved.json`` (``bbsim.solve_record``); then, in stage ``checkpoint``,
+the saved ``.aedt`` and its whole ``.aedtresults`` are copied into ``<job>/checkpoint/`` and sealed
+(``solve_record.make_checkpoint``), and stage ``extraction`` is marked right after the seal is durable. A record or
+seal not published stops the run before extraction with the solve kept (``SolveNotRecorded``).
 
 Plan mode, one job-array task (HF-057, OR-037, OR-045, HF-058): ``--plan PLAN --plan-sha256 HEX [--plan-index N]
 [--log-level L]`` and no other option. ``plan_preflight`` checks everything before a job directory or AEDT exists, and
@@ -449,7 +455,12 @@ def run_job(cfg: RunConfig, dirs: JobDirs, job_id: str, reference: dict | None =
     read here before anything is copied when the caller has not read it. A job-array task (plan mode) also gives
     ``expected_lattice``, its plan's predicted exit lattice, which the exit face must give before the solve, and
     ``plan_record`` {path, sha256, index}, the manifest's ``plan`` block; it runs only a project its record
-    confirms."""
+    confirms.
+
+    The solve is recorded before extraction (OR-058): ``prepare_and_solve`` publishes ``<job>/solved.json`` under the
+    signal hold and seals the checkpoint. A record or seal not published raises ``SolveNotRecorded`` once the session
+    has exited, after the run log names the failed step, the launch lease as the session left it and the kept solve;
+    a check after the sealed solve that fails names the record and the route that re-extracts it."""
     from bbsim.session import aedt_versions
 
     t_start = time.perf_counter()
@@ -457,29 +468,206 @@ def run_job(cfg: RunConfig, dirs: JobDirs, job_id: str, reference: dict | None =
     environment = environment_state(REPO_ROOT) if environment is None else environment
     temp = tempdir.TempSettings() if aedt_temp is None else aedt_temp
     staged = stage_project(cfg, dirs, require_record=plan_record is not None)
-    with open_session(staged.job_project, cfg.project.design, cfg.project.aedt_version, dirs, temp,
-                      launch_timeout_s, cores=cfg.solver.cores) as session:
-        hfss = session.hfss
-        if cfg.output.schema == 2:
-            # A stale or unreadable version would stop the run after its licensed solve; it costs seconds here.
-            _check_versions_for_reference(reference, aedt_versions(hfss))
-        solved = prepare_and_solve(cfg, dirs, job_id, hfss, staged, expected_lattice=expected_lattice)
-        try:
-            return extract_and_write(cfg, dirs, job_id, hfss, solved, t_start, reference, None,
-                                     environment=environment, session=session, plan_record=plan_record)
-        except Exception:
-            # The licensed solve is saved in the job's copy (prepare_and_solve) and nothing here removes it; say so,
-            # so that a failed check after it never ends in deleting the job and solving again.
-            log.error(solved_project_kept_message(solved.job_project))
-            raise
+    recorded: dict[str, Any] = {}
+    lease_id: str | None = None
+    try:
+        with open_session(staged.job_project, cfg.project.design, cfg.project.aedt_version, dirs, temp,
+                          launch_timeout_s, cores=cfg.solver.cores) as session:
+            lease_id = session.launch_lease_id
+            hfss = session.hfss
+            if cfg.output.schema == 2:
+                # A stale or unreadable version would stop the run after its licensed solve; it costs seconds here.
+                _check_versions_for_reference(reference, aedt_versions(hfss))
+            record_solve = functools.partial(_solve_recorder, cfg, dirs, job_id, environment=environment,
+                                             session=session, reference=reference, plan_record=plan_record,
+                                             recorded=recorded)
+            solved = prepare_and_solve(cfg, dirs, job_id, hfss, staged, expected_lattice=expected_lattice,
+                                       record_solve=record_solve)
+            try:
+                return extract_and_write(cfg, dirs, job_id, hfss, solved, t_start, reference, None,
+                                         environment=environment, session=session, plan_record=plan_record)
+            except Exception:
+                # The licensed solve is saved in the job's copy and sealed in its checkpoint, and nothing here removes
+                # either; say so, so that a failed check after it never ends in deleting the job and solving again.
+                log.error(solved_project_kept_message(solved.job_project, record=recorded.get("receipt"), sealed=True,
+                                                      plan=plan_record is not None))
+                raise
+    except SolveNotRecorded as exc:
+        # After the session's own way out, so the lease is named as that left it (OR-058, HF-058(2)).
+        log.error(solved_project_kept_message(staged.job_project, record=recorded.get("receipt"),
+                                              failure=exc.failure, lease=_lease_text(lease_id)))
+        raise
 
 
-def solved_project_kept_message(job_project: Path) -> str:
-    """The run log's line when a check after a finished solve fails: it names the solved project and its solution
-    folder, which stay in the job, and says why they must not be deleted."""
-    return (f"the solve finished but a check after it failed: the solved project {job_project} and its solution "
-            f"folder {job_project.with_suffix('.aedtresults')} are kept; do not delete this job (move it aside), "
-            f"because a re-extraction can reuse the solve instead of solving again")
+class SolveNotRecorded(RuntimeError):
+    """The solve finished and its save returned True, but its solve record or its sealed checkpoint was not published
+    (OR-058): the run stops before extraction with the solve kept, saved, its recovery unverified. ``failure`` names
+    the failed step and its cause; no full rerun is implied."""
+
+    def __init__(self, failure: str):
+        super().__init__(f"{failure}; the solve is saved and kept, its recovery is unverified, and nothing was "
+                         "extracted")
+        self.failure = failure
+
+
+def solved_project_kept_message(job_project: Path, *, record: Mapping[str, Any] | None = None, sealed: bool = False,
+                                plan: bool = False, failure: str | None = None, lease: str | None = None) -> str:
+    """The run log's line when the run stops after a finished solve: it names the solved project and its solution
+    folder, which stay in the job, and its solve record, or says there is none (OR-058).
+
+    - ``failure`` (the record or the seal not published): the solve was saved but its recovery is unverified; the
+      line names the failed step, the record if one was published, the launch lease (``lease``, as the session left
+      it) and says not to solve it again, recommending no rerun: what follows is the operator's call.
+    - ``sealed`` (a check after the sealed solve failed): the record ``record`` {path, sha256} and the sealed
+      checkpoint, and the route that re-extracts from them: for a config run (``plan`` False) the re-extraction's
+      options, for an array task (``plan``) the assembler's report, which prints its line."""
+    job = job_project.parent.parent
+    project = (f"the solved project {job_project} and its solution folder {job_project.with_suffix('.aedtresults')} "
+               "are kept")
+    receipt = record["path"] if record else str(job / solve_record.RECEIPT_NAME)
+    if failure is not None:
+        if record:
+            what = f"with its solve record {record['path']} (sha256 {record['sha256']}) but no sealed checkpoint"
+        elif os.path.lexists(receipt):
+            what = f"with a solve record {receipt} whose publication did not complete, and no sealed checkpoint"
+        else:
+            what = f"and there is no solve record ({solve_record.RECEIPT_NAME} was not published)"
+        return (f"the solve finished and was saved, but {failure}, so its recovery is unverified: {project}, {what}; "
+                f"launch lease {lease or 'none'}; nothing was extracted; do not delete this job (move it aside) and do "
+                "not solve it again: what follows is the operator's call")
+    if not sealed:
+        return (f"the solve finished but a check after it failed: {project}, and there is no solve record; do not "
+                "delete this job (move it aside), because a re-extraction can reuse the solve instead of solving again")
+    kept = (f"the solve finished but a check after it failed: {project}, with its solve record {receipt} and its "
+            f"sealed checkpoint {job / solve_record.CHECKPOINT_DIR} (seal {job / solve_record.SEAL_NAME}); do not "
+            "delete this job (move it aside): ")
+    if plan:
+        return kept + ("the assembler's report gives this task's re-extraction line, which reuses the solve instead "
+                       "of solving again")
+    return kept + (f"a re-extraction from the record reuses the solve instead of solving again: --from-solved {job} "
+                   "--solve-record --job-id <new-id>")
+
+
+def _lease_text(lease_id: str | None) -> str:
+    """The launch lease as a kept-solve line names it, read from the job's guard once the session has exited: its id,
+    state and outcome; ``none`` without one."""
+    if lease_id is None:
+        return "none (this session held no launch lease)"
+    try:
+        lease = licence_guard.read_lease(os.environ.get(licence_guard.GUARD_ENV) or "", lease_id)
+    except Exception as exc:  # noqa: BLE001 - named in the line; the run's own failure is what it raises
+        return f"{lease_id} (its record could not be read: {type(exc).__name__}: {exc})"
+    return f"{lease_id} {lease.get('state')} (outcome {lease.get('outcome')})"
+
+
+def _project_block(cfg: RunConfig, solved: SolvedContext) -> dict[str, Any]:
+    """The ``project`` block, the same in the manifest and the solve record (OR-058): ``job_copy`` the job's copy as
+    staged, never resolved."""
+    return {"source_path": str(solved.source), "source_sha256": solved.source_sha, "job_copy": str(solved.job_project),
+            "dataset_id_record": {"path": str(solved.record) if solved.record else None,
+                                  "dataset_id": solved.recorded_id},
+            "job_copy_sha256_before_run": solved.job_sha, "base_design": cfg.project.design,
+            "run_design": solved.run_design}
+
+
+def _reference_block(cfg: RunConfig, reference: Mapping | None) -> dict[str, Any] | None:
+    """The solve record's ``column_order_reference``: null for schema 1; ``reference`` with nulls for the reference
+    job, which measures its own; ``shared_exporter`` with the supplied object's source job and the sha256 of its
+    canonical JSON (keys sorted, compact) otherwise (OR-058, HF-041)."""
+    if cfg.output.schema != 2:
+        return None
+    if reference is None:
+        return {"method": "reference", "source_job": None, "object_sha256": None}
+    canonical = json.dumps(reference, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return {"method": "shared_exporter", "source_job": reference.get("source_job"),
+            "object_sha256": hashlib.sha256(canonical).hexdigest()}
+
+
+def _launch_scope(lease_id: str | None) -> dict[str, Any]:
+    """The launch lease's recorded scope identity {began_utc, launcher, boot_id}, read from the job's guard without
+    its lock, for the solve record (OR-058). Nulls, with a warning, when the session holds no lease or its record
+    cannot be read: the record then fails the source lease check, and the run goes on."""
+    nulls = {"began_utc": None, "launcher": None, "boot_id": None}
+    if lease_id is None:
+        log.warning("solve record: the session holds no launch lease, so the record names no launch scope and cannot "
+                    "pass the source lease check (HF-058(2))")
+        return nulls
+    try:
+        return solve_record.launch_scope_identity(
+            licence_guard.read_lease(os.environ.get(licence_guard.GUARD_ENV) or "", lease_id))
+    except Exception as exc:  # noqa: BLE001 - the record names no scope; the run goes on (OR-058)
+        log.warning("solve record: launch lease %s could not be read (%s: %s), so the record names no launch scope",
+                    lease_id, type(exc).__name__, exc)
+        return nulls
+
+
+def solve_receipt(cfg: RunConfig, dirs: JobDirs, job_id: str, solved: SolvedContext, *,
+                  environment: EnvironmentState, session: OpenSession, reference: Mapping | None,
+                  plan_record: Mapping | None) -> dict[str, Any]:
+    """``<job>/solved.json`` as the solve-record design's table gives it (OR-058), with ``created_utc`` and
+    ``solve.saved_utc`` left to the publication. The blocks the manifest also has keep its names and nesting, so a
+    reader of a manifest reads a record unchanged. Built from what the run holds before the signal hold: no AEDT
+    call, and the launch lease's scope is read here, so the hold covers only the save and the publication."""
+    ctx, lattice, grid, freq = solved.ctx, solved.lattice, solved.grid, cfg.solver.frequency_ghz
+    return {
+        "schema": solve_record.SCHEMA,
+        "created_utc": None,
+        "git_commit": environment.commit,
+        "environment_state": environment.record(),
+        "config": config_to_dict(cfg),
+        "plan": None if plan_record is None else {"path": str(plan_record["path"]), "sha256": plan_record["sha256"],
+                                                  "index": plan_record["index"]},
+        "job": {"id": job_id, "root": str(dirs.root), "solve_time_s": solved.solve_s},
+        "project": _project_block(cfg, solved),
+        "geometry": {"object": cfg.geometry.object, "units": "mm", "material": solved.solid["material"]},
+        "excitation": {"plane_wave": solved.plane_wave, "ei_v_per_m": cfg.excitation.ei_v_per_m,
+                       "incident_phi_deg": ctx.phi_values.tolist(), "incident_theta_deg": ctx.theta_values.tolist(),
+                       "polarizations": list(cfg.output.polarizations), "incoming_power_w": ctx.incoming_power_w},
+        "solver": {"setup": solved.setup, "parametric_sweep": solved.parametric, "solution": ctx.solution,
+                   "frequency_label": frequency_label(freq), "max_delta_e": cfg.solver.max_delta_e,
+                   "max_passes": cfg.solver.max_passes, "cores": cfg.solver.cores,
+                   "initial_mesh_settings": {"requested": copy.deepcopy(solved.mesh_requested),
+                                             "inherited_from_base_design": copy.deepcopy(solved.mesh_inherited)},
+                   "wall_facets": copy.deepcopy(solved.wall_facets),
+                   "solved_variations": list(solved.variations)},
+        "far_field": {"sphere": solved.sphere, "theta_step_deg": grid.theta_step_deg,
+                      "phi_step_deg": grid.phi_step_deg, "points_per_angle": grid.points_per_angle},
+        "exit_field": {"grid": lattice.axis_record() if lattice is not None else None,
+                       "step_mm": list(lattice.step_mm) if lattice is not None else None,
+                       "lattice_points": lattice.lattice_points if lattice is not None else None},
+        "column_order_reference": _reference_block(cfg, reference),
+        "versions": copy.deepcopy(solved.versions),
+        "aedt": copy.deepcopy(session.aedt),
+        "aedt_temp": copy.deepcopy(session.aedt_temp),
+        "lease": session.launch_lease_id,
+        "launch_scope": _launch_scope(session.launch_lease_id),
+        "host": socket.gethostname(),
+        "slurm": {name: os.environ.get(name) for name, _, _ in solve_record.SLURM_FIELDS},
+        "solve": {"saved_utc": None},
+        "checkpoint": {"seal": solve_record.SEAL_NAME},
+    }
+
+
+def _solve_recorder(cfg: RunConfig, dirs: JobDirs, job_id: str, solved: SolvedContext, *,
+                    environment: EnvironmentState, session: OpenSession, reference: Mapping | None,
+                    plan_record: Mapping | None, recorded: dict) -> Callable[[str], None]:
+    """``prepare_and_solve``'s ``record_solve``: builds the receipt before the signal hold and returns the publication,
+    which the hold covers. Given the time the solve's save returned True, the publication sets ``solve.saved_utc`` and
+    ``created_utc``, publishes ``<job>/solved.json`` exclusively and durably, sets ``recorded["receipt"]`` and
+    ``stopped.json``'s ``solve_record`` to {path, sha256}, and logs the receipt line (OR-058)."""
+    receipt = solve_receipt(cfg, dirs, job_id, solved, environment=environment, session=session,
+                            reference=reference, plan_record=plan_record)
+    path = dirs.root / solve_record.RECEIPT_NAME
+
+    def publish(saved_utc: str) -> None:
+        receipt["solve"]["saved_utc"] = saved_utc
+        receipt["created_utc"] = _utc_now()
+        sha = solve_record.publish_json(path, receipt)
+        recorded["receipt"] = {"path": str(path), "sha256": sha}
+        _ending.solve_record = dict(recorded["receipt"])
+        log.info("solve record %s written (sha256 %s)", path, sha)
+
+    return publish
 
 
 def _require_vacuum(solid: Mapping[str, Any]) -> None:
@@ -561,13 +749,22 @@ def _require_expected_lattice(face_geometry: Any, lattice: Any, expected: Mappin
 
 
 def prepare_and_solve(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, staged: StagedProject, *,
-                      expected_lattice: Mapping | None = None) -> SolvedContext:
+                      expected_lattice: Mapping | None = None,
+                      record_solve: Callable[[SolvedContext], Callable[[str], None]] | None = None) -> SolvedContext:
     """Set up the run design in the open job copy as the legacy script did, check what can be checked before the
     solve, solve, and verify that every requested polarization was solved. Returns what extraction needs.
 
     ``staged`` is ``stage_project``'s result: the copy that ``hfss`` opened, made and hashed before the session.
     ``expected_lattice`` (plan mode) is the plan's predicted exit lattice, which the face's must equal before the
-    solve (HF-057)."""
+    solve (HF-057).
+
+    ``record_solve`` (``run_job``'s; OR-058, HF-059), given the solve's context, builds the solve record and returns
+    its publication, which takes the time the save returned True. With it, once the variations are checked: TERM and
+    USR1 are held (``licence_guard.hold_stop_signals``) across the solve's checked save and the record's publication,
+    and a stop in between is taken when the hold is lifted, the original exception kept; a refused save publishes
+    nothing; then, in stage ``checkpoint``, ``solve_record.make_checkpoint`` copies and seals the saved project and
+    marks stage ``extraction`` right after the seal's parent fsync. A record or seal not published raises
+    ``SolveNotRecorded`` (the copy is never retried). Without it, the solve is saved and nothing is recorded."""
     from bbsim.extract import ExtractionContext, describe_exit_face, exit_grid
     from bbsim.geometry import create_exit_coordinate_system, create_exit_face_list, select_faces
     from bbsim.hfss_setup import (
@@ -688,8 +885,7 @@ def prepare_and_solve(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sta
     # that fails during extraction closes the project unsaved (HPC steps 4 and 4a lost their solves that way).
     # A save AEDT refuses (PyAEDT's False, or an exception) stops the run here, before any export, and before the
     # message that the solved project is kept (CDX-046).
-    save_project(hfss, "the solve")
-    return SolvedContext(
+    solved = SolvedContext(
         ctx=ctx, face_geometry=face_geometry, lattice=lattice, entrance=entrance, exit_face=exit_face, solid=solid,
         setup=setup, parametric=parametric, sphere=sphere, grid=grid, plane_wave=plane_wave, wall_facets=wall_facets,
         mesh_inherited=mesh_inherited, mesh_requested=mesh_requested, variations=variations, messages=messages,
@@ -697,6 +893,57 @@ def prepare_and_solve(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sta
         job_sha=staged.job_sha, recorded_id=staged.recorded_id, record=staged.record, run_design=run_design,
         versions=versions,
     )
+    if record_solve is None:
+        save_project(hfss, "the solve")
+        return solved
+    _save_and_record(hfss, solved, record_solve)
+    stop.mark_stage(solve_record.CHECKPOINT_STAGE)
+    try:
+        solve_record.make_checkpoint(dirs.root, staged.job_project, on_sealed=lambda: stop.mark_stage("extraction"))
+    except Exception as exc:  # noqa: BLE001 - any refusal keeps the solve and stops before extraction (OR-058)
+        raise SolveNotRecorded(f"the checkpoint's barrier failed at {getattr(exc, 'step', 'an unnamed step')} "
+                               f"({type(exc).__name__}: {exc})") from exc
+    return solved
+
+
+def _save_and_record(hfss: Any, solved: SolvedContext, record_solve: Callable[[SolvedContext], Callable[[str], None]]
+                     ) -> None:
+    """The solve's checked save and its record's publication under one signal hold (HF-059, OR-058). The record is
+    built first, outside the hold (its launch scope read included); a build that fails still lets the save run, then
+    stops the run with ``SolveNotRecorded``. A refused save (``SaveError``) publishes nothing. A stop that came during
+    the hold is taken at the lift: after a failure the failure is raised, with the stop recorded and raised in the
+    log, so the run still ends with the stop's code; after success the stop's ``SystemExit`` is raised, the record
+    published. A failed publication is not retried: one that failed before its link left nothing (its temporary file
+    is removed), one that failed after it (the directory's fsync) left a whole file whose publication did not complete,
+    and either way the run stops before extraction with the solve kept."""
+    from bbsim.hfss_setup import save_project
+
+    build_error: Exception | None = None
+    publish: Callable[[str], None] | None = None
+    try:
+        publish = record_solve(solved)
+    except Exception as exc:  # noqa: BLE001 - the save still runs; the run then stops before extraction (OR-058)
+        build_error = exc
+    hold = licence_guard.hold_stop_signals()
+    try:
+        save_project(hfss, "the solve")
+        saved_utc = _utc_now()
+        if build_error is not None:
+            raise SolveNotRecorded(f"the solve record could not be built ({type(build_error).__name__}: "
+                                   f"{build_error})") from build_error
+        try:
+            publish(saved_utc)
+        except Exception as exc:  # noqa: BLE001 - named; nothing was published unless the link was made (OR-058)
+            raise SolveNotRecorded(f"the solve record's publication failed ({type(exc).__name__}: {exc})") from exc
+    except BaseException:
+        try:
+            hold.lift()
+        except BaseException as held:  # noqa: BLE001 - the stop is recorded and raised; the original goes up
+            log.error("stop: %s(%s) taken as the signal hold was lifted after the solve's save or its record failed; "
+                      "that failure is raised, and the run ends with the stop's code", type(held).__name__,
+                      getattr(held, "code", held))
+        raise
+    hold.lift()
 
 
 # BBRsim pairs the two polarizations' exit points by row and requires equal X, Y and Z to this (BBR012 at load).
@@ -783,6 +1030,8 @@ def extract_and_write(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sol
     check_before_aedt(cfg, reference)   # pure; repeated here for callers that did not come through run_job
     if schema == 2:
         _require_v2_exit_face(cfg, solved)   # every path in, a --from-solved context included
+    log.info("extraction started: Ephi=%s of %s from %s", ",".join(str(e) for e in cfg.output.polarizations),
+             solved.run_design, solved.job_project)
     ctx = solved.ctx
     freq = cfg.solver.frequency_ghz
     dataset_id = cfg.project.dataset_id
@@ -914,12 +1163,7 @@ def extract_and_write(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sol
         config=config_to_dict(cfg),
         job={"id": job_id, "root": str(dirs.root), "wall_time_s": time.perf_counter() - t_start,
              "solve_time_s": solved.solve_s},
-        project={"source_path": str(solved.source), "source_sha256": solved.source_sha,
-                 "job_copy": str(solved.job_project),
-                 "dataset_id_record": {"path": str(solved.record) if solved.record else None,
-                                       "dataset_id": solved.recorded_id},
-                 "job_copy_sha256_before_run": solved.job_sha, "base_design": cfg.project.design,
-                 "run_design": solved.run_design},
+        project=_project_block(cfg, solved),
         geometry={"object": cfg.geometry.object, "units": "mm", "material": solved.solid["material"],
                   "bounding_box_mm": solved.solid["bounding_box_mm"],
                   "entrance_face": asdict(entrance), "exit_face": asdict(exit_face),
@@ -1848,13 +2092,15 @@ def _log_system_exit(what: str, exc: SystemExit) -> None:
 
 class _Ending:
     """What ``main`` needs at the run's end for ``stopped.json`` and plan mode's RESULT line, set as the run learns it:
-    plan mode or not, the job directory, the plan task's index, and the session's AEDT temp record (HF-059)."""
+    plan mode or not, the job directory, the plan task's index, the session's AEDT temp record (HF-059), and the
+    run's published solve record (OR-058)."""
 
     def __init__(self, plan: bool = False) -> None:
         self.plan = plan
         self.job_root: Path | None = None
         self.index: int | None = None
         self.aedt_temp: Mapping | None = None
+        self.solve_record: dict | None = None       # {path, sha256} once solved.json is published (OR-058)
 
 
 _ending = _Ending()
@@ -1892,6 +2138,7 @@ def _record_stop(final: int) -> None:
     if current is None:
         return
     record = stop_record(current, _ending.aedt_temp, final)
+    record["solve_record"] = None if _ending.solve_record is None else dict(_ending.solve_record)
     path = None if _ending.job_root is None else Path(_ending.job_root) / STOPPED_NAME
     if path is not None:
         try:
