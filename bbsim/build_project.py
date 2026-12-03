@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from bbsim import stop
 from bbsim.config import FaceSelector
 from bbsim.geometry import GeometryError, check_face_area, select_face_on_bounding_plane
 from bbsim.geometry_spec import GeometrySpec, GeometrySpecError, load_geometry_spec, plan_text
@@ -106,6 +107,7 @@ def build(spec: GeometrySpec, spec_file: Path, output: Path, version: str, *, re
     stage = "build"
     try:
         with aedt_session(None, design=spec.project.design, version=version) as hfss:
+            stop.mark_stage("build")    # a stop names the build's session, its way out included (HF-059)
             versions = aedt_versions(hfss)
             hfss.modeler.model_units = "mm"
             created = hfss.modeler.create_cylinder(orientation="Z", origin=[0.0, 0.0, 0.0], radius=solid.radius_mm,
@@ -120,6 +122,7 @@ def build(spec: GeometrySpec, spec_file: Path, output: Path, version: str, *, re
         if reopen:
             stage = "reopen"
             with aedt_session(output, design=None, version=version) as hfss:
+                stop.mark_stage("build")
                 reopened = inventory_project(hfss)
     except Exception as exc:  # noqa: BLE001 - recorded below and reported as exit 3; the session is already released
         log.exception("%s session failed", stage)

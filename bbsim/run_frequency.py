@@ -11,8 +11,15 @@ solve, under the source manifest's configuration (HF-050).
 
 Every run (HF-057): the code checkout's state is read once before the job starts; the session opens with PyAEDT's
 launch timeout, must have opened the job's own copy, and records AEDT's process id and port; AEDT's temp directory is
-recorded and, by ``--aedt-temp``, pointed at the job (``bbsim.aedt_temp``); ``main`` owns its log handlers and turns
-SIGTERM into ``SystemExit(143)`` so the cleanup on the way out runs.
+recorded and, by ``--aedt-temp``, pointed at the job (``bbsim.aedt_temp``); ``main`` owns its log handlers.
+
+A stop (HF-059, HF-058(2)): for the length of ``main`` TERM and USR1 go through ``bbsim.stop``, which raises
+``SystemExit(143)`` or ``SystemExit(138)`` and stops the launch scope with no AEDT call. The run marks its stages
+(``STOP_STAGES``: the session marks ``launch``, then ``setup``, ``solve``, ``checkpoint`` and ``extraction``), so a
+stop names where it came. Whenever a stop is recorded, however the run ends (a stop in the way out of a run that
+finished included, with stage ``way out``), ``<job>/stopped.json`` records it: {signal, utc, deliveries, stage,
+interrupted_stage, lease, outcome, evidence, seconds_used, aedt_temp_restore_skipped, exit_code}. It is never
+``manifest.json``, which ``--from-solved`` takes for a finished job.
 
 Plan mode, one job-array task (HF-057, OR-037, OR-045, HF-058): ``--plan PLAN --plan-sha256 HEX [--plan-index N]
 [--log-level L]`` and no other option. ``plan_preflight`` checks everything before a job directory or AEDT exists, and
@@ -32,7 +39,12 @@ solve and records the plan block in the manifest; ``bbsim.run_acceptance`` judge
 report is written, ``done.json`` records the completion and its verdict, PASS or a deterministic FAIL. The log ends
 ``done; manifest at <path>`` (exit 0) or ``completed; acceptance FAIL (<rows>); manifest at <path>`` (exit 1); a run
 that stops before the report writes no ``done.json`` (exit 1). A launch lease the guard refuses for want of capacity
-is named as a refusal; any other guard failure before AEDT starts is named as a fault.
+is named as a refusal; any other guard failure before AEDT starts is named as a fault; under a stop, the guard's
+closed lock window is the stop. The array script execs the runner, so plan mode prints the script's former last line
+itself, on stdout, as the run's last line: ``== RESULT: PASS`` (exit 0), ``== RESULT: FAIL the runner refused task <i>
+before AEDT (exited 2)``, ``== RESULT: FAIL stopped by <SIGTERM|SIGUSR1> in stage <stage> (exit <143|138>; lease
+<outcome>)``, or ``== RESULT: FAIL the runner exited <rc> on task <i> (its job's done.json, run.log and array_run.json
+say why)``.
 """
 from __future__ import annotations
 
@@ -46,11 +58,9 @@ import math
 import os
 import re
 import shutil
-import signal
 import socket
 import subprocess
 import sys
-import threading
 import time
 import tomllib
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -63,7 +73,7 @@ from typing import Any
 import numpy as np
 
 from bbsim import aedt_temp as tempdir
-from bbsim import array_plan, dataset_v2, frequency_grid, licence_guard
+from bbsim import array_plan, dataset_v2, frequency_grid, licence_guard, stop
 from bbsim.config import RunConfig, build_config, config_to_dict, load_config
 from bbsim.dataset_record import REEXPORT_TOOL, build_dataset_record, build_dataset_record_v2, modes_record_v2
 from bbsim.dataset_v2 import DatasetV2Error
@@ -74,12 +84,14 @@ from bbsim.naming import dataset_record_name, frequency_design_name, frequency_l
 from bbsim.paths import JobDirs, create_job_dirs, default_job_id, job_root
 from bbsim.sampling import incident_angle_values, incoming_power_w
 from bbsim.schema import KEY_COLUMNS
-from bbsim.session import DEFAULT_LAUNCH_TIMEOUT_S, launch_timeout_setting
+from bbsim.session import DEFAULT_LAUNCH_TIMEOUT_S, active_launch_lease, launch_timeout_setting
 
 log = logging.getLogger("bbsim.run")
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
-EXIT_SIGTERM = 143   # 128 + SIGTERM, as a shell reports a process ended by it
+EXIT_SIGTERM = stop.EXIT_TERM   # 128 + SIGTERM, as a shell reports a process ended by it
+STOP_STAGES = ("launch", "setup", "solve", "checkpoint", "extraction", "build")   # the stages a stop can name (HF-059)
+STOPPED_NAME = "stopped.json"   # in the job: a recorded stop, whatever the ending (HF-059)
 
 # Plan mode (HF-057): the options it takes, the variables that would attach PyAEDT to another desktop, its records
 PLAN_MODE_OPTIONS = ("plan", "plan_sha256", "plan_index", "log_level")
@@ -217,22 +229,6 @@ def _setup_logging(logfile: Path, level: str) -> Callable[[], None]:
     return remove
 
 
-def _exit_on_sigterm(signum: int, frame: Any) -> None:
-    raise SystemExit(EXIT_SIGTERM)
-
-
-def _handle_sigterm() -> Callable[[], None]:
-    """For the length of ``main``, SIGTERM (Slurm's time limit, scancel) raises ``SystemExit(143)``, so the blocks on
-    the way out run when Python regains control: the temp-directory restore, the session's release and launch-lease
-    wait, the log handlers' removal. Best effort: a handler runs only between bytecodes, so during a blocking AEDT call
-    it waits, and Slurm's SIGKILL follows after KillWait. Returns the function that puts the previous handler back;
-    outside the main thread, where Python allows no handler, nothing changes."""
-    if threading.current_thread() is not threading.main_thread():
-        return lambda: None
-    previous = signal.signal(signal.SIGTERM, _exit_on_sigterm)
-    return lambda: signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
-
-
 @contextmanager
 def aedt_messages_on_error(hfss: Any, seen: set[str]) -> Iterator[None]:
     """On an exception in the block, log AEDT's message-manager entries not in ``seen``, then re-raise.
@@ -298,14 +294,16 @@ class SolvedContext:
 
 @dataclass(frozen=True)
 class OpenSession:
-    """A run's open AEDT session: the app, the manifest's ``aedt`` {pid, port} and ``aedt_temp`` records, and
+    """A run's open AEDT session: the app, the manifest's ``aedt`` {pid, port} and ``aedt_temp`` records,
     ``before_write``, which restores AEDT's temp directory once the run's last AEDT call is made, so the manifest
-    records the outcome (HF-057)."""
+    records the outcome (HF-057), and ``launch_lease_id``, the session's launch lease (HF-058), with or without a
+    stop."""
 
     hfss: Any
     aedt: dict
     aedt_temp: dict
     before_write: Callable[[], None]
+    launch_lease_id: str | None = None
 
 
 def _positive_int(value: Any) -> int | None:
@@ -335,16 +333,19 @@ def open_session(job_project: Path, design: str, version: str, dirs: JobDirs, te
                  launch_timeout_s: float, *, cores: int | None) -> Iterator[OpenSession]:
     """The run's one AEDT session (HF-057): in env mode TMPDIR and TMP are exported first; the session starts with
     the launch timeout; the open project is checked to be the job's copy; AEDT's temp directory is recorded and, in
-    task mode, pointed at the job and restored on the way out, however the block ends. ``cores`` is the solve's, which
-    ansysedt takes through ``ANSYSEM_TASKS_PER_NODE``; None for a session that solves nothing (HF-060)."""
+    task mode, pointed at the job and restored on the way out, however the block ends, a stop's excepted (its skipped
+    restore is recorded, HF-059). ``cores`` is the solve's, which ansysedt takes through ``ANSYSEM_TASKS_PER_NODE``;
+    None for a session that solves nothing (HF-060)."""
     from bbsim.session import aedt_session
 
     with tempdir.exported_env(temp, dirs.root):
         with aedt_session(job_project, design, version, launch_timeout_s=launch_timeout_s, cores=cores) as hfss:
             aedt = check_open_project(hfss, job_project)
             with tempdir.around_session(hfss, temp, dirs.root) as record:
+                _ending.aedt_temp = record      # its restore_skipped, under a stop, goes into stopped.json (HF-059)
                 yield OpenSession(hfss=hfss, aedt=aedt, aedt_temp=record,
-                                  before_write=functools.partial(tempdir.restore, hfss, temp, record))
+                                  before_write=functools.partial(tempdir.restore, hfss, temp, record),
+                                  launch_lease_id=active_launch_lease())
 
 
 def is_reference_job(cfg: RunConfig) -> bool:
@@ -590,6 +591,7 @@ def prepare_and_solve(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sta
     from bbsim.inventory import object_record
     from bbsim.session import aedt_versions
 
+    stop.mark_stage("setup")
     job_project = staged.job_project
     freq = cfg.solver.frequency_ghz
     run_design = frequency_design_name(cfg.project.design, freq)
@@ -661,11 +663,11 @@ def prepare_and_solve(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sta
     log.info("solving %s with %d cores (%d incident angles x 2 polarizations)", setup, cfg.solver.cores,
              len(phi_values) * len(theta_values))
     t_solve = time.perf_counter()
-    if not solve(hfss, cfg.solver.cores):
-        raise RuntimeError("hfss.analyze returned False")
+    stop.mark_stage("solve")
+    solve(hfss, cfg.solver.cores)
     solve_s = time.perf_counter() - t_solve
     log.info("solve finished in %.1f s", solve_s)
-    # analyze() returning True proves nothing (HPC step 4, baseline1: 66 s, no adaptive pass, no fields).
+    # A finished solve proves nothing (HPC step 4, baseline1: 66 s, no adaptive pass, no fields).
     # Ask AEDT what it solved, and keep its own messages: the solver's reason lives only there.
     messages = aedt_messages(hfss)
     for message in messages:
@@ -772,6 +774,7 @@ def extract_and_write(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sol
     from bbsim.hfss_setup import EXIT_CS, EXIT_FACE_LIST, export_convergence_text, save_project
     from bbsim.readers import require_finite_table
 
+    stop.mark_stage("extraction")
     schema = cfg.output.schema
     if schema == 1 and reexport is not None:
         raise ValueError("a re-export record applies to schema 2 only; this run writes schema 1")
@@ -1130,6 +1133,7 @@ def prepare_from_solved(source: SourceJob, dirs: JobDirs, job_id: str, hfss: Any
     from bbsim.naming import parametric_setup_name, plane_wave_name, setup_name
     from bbsim.session import aedt_versions
 
+    stop.mark_stage("setup")
     cfg = source.config
     freq = cfg.solver.frequency_ghz
     run_design = source.manifest["project"]["run_design"]
@@ -1242,8 +1246,8 @@ def _environment_log_line(environment: EnvironmentState) -> str:
 
 
 def _run_logged(what: str, run: Callable[[], Path]) -> int:
-    """Run the job and log how it ended: 0 with the manifest's path last, 1 on an error, and ``SystemExit`` (SIGTERM's
-    143) logged and raised again once the session's own cleanup has run."""
+    """Run the job and log how it ended: 0 with the manifest's path last, 1 on an error, and ``SystemExit`` (a stop's
+    143 or 138, HF-059) logged and raised again once the session's own way out has run."""
     try:
         manifest = run()
     except SystemExit as exc:
@@ -1278,6 +1282,7 @@ def _main_from_solved(args: argparse.Namespace, cleanup: ExitStack) -> int:
     except (OSError, ValueError, ImportError, licence_guard.GuardError, EnvironmentStateError) as exc:
         print(f"refused before the job started: {exc}", file=sys.stderr)
         return 2
+    _ending.job_root = dirs.root
     cleanup.callback(_setup_logging(dirs.logs / "run.log", args.log_level))
     write_json(dirs.root / "effective_config.json", config_to_dict(source.config))
     log.info("job %s -> %s: schema-2 re-export of %s, no solve", args.job_id, dirs.root, source.job_dir)
@@ -1695,6 +1700,7 @@ def _main_plan(args: argparse.Namespace, cleanup: ExitStack, argv: Sequence[str]
     except (OSError, ValueError, ImportError, licence_guard.GuardError, EnvironmentStateError) as exc:
         print(f"refused before the job started: {exc}", file=sys.stderr)
         return 2
+    _ending.job_root, _ending.index = dirs.root, task.index
     cleanup.callback(_setup_logging(dirs.logs / "run.log", args.log_level))
     _write_json_atomic(dirs.root / START_NAME, start_record(task, dirs, argv, os.environ))
     write_json(dirs.root / "effective_config.json", config_to_dict(task.cfg))
@@ -1716,6 +1722,13 @@ def _main_plan(args: argparse.Namespace, cleanup: ExitStack, argv: Sequence[str]
     except SystemExit as exc:
         _log_system_exit("job", exc)
         raise
+    except licence_guard.LockWindowClosed as exc:
+        if stop.current() is None:
+            log.error(guard_failure_line(task, exc))
+            return 1
+        # Under a stop the guard's closed lock window is the stop's, never a guard refusal (HF-059).
+        log.warning("stop: the licence guard's lock window closed under the stop (%s)", exc)
+        stop.raise_stop()
     except licence_guard.GuardError as exc:
         log.error(guard_failure_line(task, exc))
         return 1
@@ -1764,22 +1777,139 @@ def _judge(task: TaskContext, dirs: JobDirs, manifest: Path) -> int:
 
 
 def _log_system_exit(what: str, exc: SystemExit) -> None:
-    log.error("%s stopped by SystemExit(%s)%s; what the cleanup on the way out did (the session's release, the launch "
-              "lease, AEDT's temp directory) is logged above", what, exc.code,
-              " from SIGTERM" if exc.code == EXIT_SIGTERM else "")
+    signal_name = {stop.EXIT_TERM: " from SIGTERM", stop.EXIT_USR1: " from SIGUSR1"}.get(exc.code, "")
+    log.error("%s stopped by SystemExit(%s)%s; what the way out did (the session's release or the stop of its launch "
+              "scope, the launch lease, AEDT's temp directory) is logged above", what, exc.code, signal_name)
+
+
+class _Ending:
+    """What ``main`` needs at the run's end for ``stopped.json`` and plan mode's RESULT line, set as the run learns it:
+    plan mode or not, the job directory, the plan task's index, and the session's AEDT temp record (HF-059)."""
+
+    def __init__(self, plan: bool = False) -> None:
+        self.plan = plan
+        self.job_root: Path | None = None
+        self.index: int | None = None
+        self.aedt_temp: Mapping | None = None
+
+
+_ending = _Ending()
+
+
+def _stage_text(current: stop.Stop) -> str:
+    """The stop's stage as the records name it: a way-out stop names whose way out it was (``way out after solve``);
+    ``none`` before any stage was marked."""
+    if current.stage == stop.WAY_OUT_STAGE and current.interrupted_stage:
+        return f"{current.stage} after {current.interrupted_stage}"
+    return current.stage or "none"
+
+
+def stop_record(current: stop.Stop, aedt_temp: Mapping | None, exit_code: int) -> dict:
+    """``stopped.json``, and ``run_modes``' manifest ``stop`` (HF-059): the stop's first signal and time, every
+    delivery, the stage it came in and the stage it interrupted, the launch lease and its outcome as the stop's report
+    gives them (null when no report exists: a signal before the lease was held), the rest of that report as evidence,
+    the seconds from the first delivery to this record, the task-mode restore the stop skipped (null when none was
+    skipped, as in off mode; its ``cfg`` is the config glob), and the run's exit code."""
+    report = dict(current.report) if current.report is not None else None
+    lease = report.pop("lease", None) if report is not None else None
+    outcome = report.pop("outcome", None) if report is not None else None
+    used = None if current.monotonic is None else round(time.monotonic() - current.monotonic, 3)
+    return {"signal": current.signal, "utc": current.utc, "deliveries": list(current.deliveries),
+            "stage": current.stage, "interrupted_stage": current.interrupted_stage, "lease": lease,
+            "outcome": outcome, "evidence": report, "seconds_used": used,
+            "aedt_temp_restore_skipped": None if aedt_temp is None else aedt_temp.get("restore_skipped"),
+            "exit_code": exit_code}
+
+
+def _record_stop(final: int) -> None:
+    """Under a recorded stop, whatever the ending, write ``<job>/stopped.json`` and log the run's last line about it.
+    A stop before the job directory exists has nowhere to be recorded but the log (nothing was started)."""
+    current = stop.current()
+    if current is None:
+        return
+    record = stop_record(current, _ending.aedt_temp, final)
+    path = None if _ending.job_root is None else Path(_ending.job_root) / STOPPED_NAME
+    if path is not None:
+        try:
+            _write_json_atomic(path, record)
+        except (OSError, TypeError, ValueError) as exc:
+            log.error("stop: %s could not be written: %s", path, exc)
+            path = None
+    ended_by_stop = final == stop.exit_code()
+    (log.error if ended_by_stop else log.warning)(
+        "stop: %s in stage %s; launch lease %s %s; exit %d%s; recorded in %s", current.signal, _stage_text(current),
+        record["lease"] or "none", record["outcome"] or "none", final,
+        "" if ended_by_stop else " (the run's own: the stop came in its way out)",
+        path if path is not None else "the log only")
+
+
+def result_line(final: int) -> str:
+    """Plan mode's last stdout line, the array script's former last line (HF-059): the script execs the runner."""
+    index = _ending.index if _ending.index is not None else (os.environ.get("SLURM_ARRAY_TASK_ID") or "?")
+    current = stop.current()
+    if final == 0:
+        return "== RESULT: PASS"
+    if current is not None and final == stop.exit_code():
+        outcome = (current.report or {}).get("outcome") or "none"
+        return (f"== RESULT: FAIL stopped by {current.signal} in stage {_stage_text(current)} (exit {final}; lease "
+                f"{outcome})")
+    if final == 2:
+        return f"== RESULT: FAIL the runner refused task {index} before AEDT (exited 2)"
+    return (f"== RESULT: FAIL the runner exited {final} on task {index} (its job's done.json, run.log and "
+            f"array_run.json say why)")
+
+
+def _dispatch(argv: list[str], cleanup: ExitStack) -> int:
+    args = parse_args(argv)
+    if args.plan is not None:
+        return _main_plan(args, cleanup, argv)
+    if args.from_solved is not None:
+        return _main_from_solved(args, cleanup)
+    return _main_config(args, cleanup)
 
 
 def main(argv: list[str] | None = None) -> int:
-    """The CLI. For the length of the run SIGTERM raises ``SystemExit(143)``, and the run's log handlers are removed
-    and closed on the way out, so ``main`` can run twice in one process (HF-057)."""
-    with ExitStack() as cleanup:
-        cleanup.callback(_handle_sigterm())
-        args = parse_args(argv)
-        if args.plan is not None:
-            return _main_plan(args, cleanup, list(sys.argv[1:] if argv is None else argv))
-        if args.from_solved is not None:
-            return _main_from_solved(args, cleanup)
-        return _main_config(args, cleanup)
+    """The CLI. For the length of the run TERM and USR1 go through ``bbsim.stop`` (HF-059); a recorded stop is
+    reset first, so ``main`` can run twice in one process. Under a stop, however the run ends, ``stopped.json`` is
+    written and the log's last line names it; the exit is ``stop.ending_code``'s, so a stop swallowed into a return
+    still ends with its code, and a stop that came only in the way out of a finished run leaves the run's own. Plan
+    mode prints its RESULT line on stdout, last. The run's log handlers are removed and closed on the way out
+    (HF-057)."""
+    global _ending
+    args = list(sys.argv[1:] if argv is None else argv)
+    stop.reset()
+    _ending = _Ending(plan=any(a == "--plan" or a.startswith("--plan=") for a in args))
+    restore = stop.install()
+    raised: SystemExit | None = None
+    error: Exception | None = None
+    try:
+        with ExitStack() as cleanup:
+            try:
+                code: Any = _dispatch(args, cleanup)
+            except SystemExit as exc:
+                code, raised = exc.code, exc
+            except Exception as exc:  # noqa: BLE001 - plan mode reports it in its RESULT line; otherwise raised again
+                if _ending.plan:
+                    log.exception("the runner failed")
+                else:
+                    error = exc
+                code = 1
+            # From here on a first signal is recorded, never raised: the run's own ending stands, and is recorded.
+            stop.begin_way_out()
+            final = stop.ending_code(code)
+            _record_stop(final)
+        if _ending.plan:
+            print(result_line(final), flush=True)
+    finally:
+        restore()
+    if error is not None:
+        raise error
+    if raised is not None:
+        own = 0 if raised.code is None else raised.code if isinstance(raised.code, int) else 1
+        if final != own:
+            raise SystemExit(final) from raised
+        raise raised
+    return final
 
 
 def _main_config(args: argparse.Namespace, cleanup: ExitStack) -> int:
@@ -1806,6 +1936,7 @@ def _main_config(args: argparse.Namespace, cleanup: ExitStack) -> int:
         return 2
     job_id = args.job_id or default_job_id()
     dirs = create_job_dirs(cfg.output.root, cfg.project.dataset_id, cfg.solver.frequency_ghz, job_id)
+    _ending.job_root = dirs.root
     cleanup.callback(_setup_logging(dirs.logs / "run.log", args.log_level))
     write_json(dirs.root / "effective_config.json", config_to_dict(cfg))
     log.info("job %s -> %s (schema %d)", job_id, dirs.root, cfg.output.schema)

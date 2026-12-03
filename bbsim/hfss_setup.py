@@ -235,10 +235,12 @@ def solve(hfss: Any, cores: int, *, poll_s: float = 5.0, start_poll_s: float = 2
     The running check is ``AreThereSimulationsRunning(1)``, running or pending, every read logged raw with its type.
     The solve has started at the first truthy read, polled every ``start_poll_s`` for up to ``start_wait_s``; it has
     finished after ``done_reads`` consecutive falsy reads, ``poll_s`` apart, so a falsy read between queued analyses
-    does not end the poll. ``stop.check()`` runs at every poll, so a stop whose SystemExit an error handler swallowed
-    still ends the run (HF-059). A solve never seen running (finished before the first read, or never started, as on a
-    licence failure) returns True after ``start_wait_s``: the runners' own checks of what was solved decide.
+    does not end the poll. ``stop.check()`` runs before ``AnalyzeAll(False)`` and at every poll, so a stop already
+    recorded starts no analysis, and one whose SystemExit an error handler swallowed still ends the run (HF-059). A
+    solve never seen running (finished before the first read, or never started, as on a licence failure) returns True
+    after ``start_wait_s``: the runners' own checks of what was solved decide.
     """
+    stop.check()
     log.info("starting the analysis without blocking: the design's AnalyzeAll(False), the run's %d cores set by "
              "ANSYSEM_TASKS_PER_NODE in the desktop's environment (HF-060)", cores)
     called = clock()

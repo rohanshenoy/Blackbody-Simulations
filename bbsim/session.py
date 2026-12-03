@@ -24,6 +24,15 @@ DEFAULT_LAUNCH_TIMEOUT_S = 120.0
 TASKS_PER_NODE_ENV = "ANSYSEM_TASKS_PER_NODE"
 
 
+_open: list[licence_guard.LaunchLease] = []     # the launch leases of the sessions open in this process, innermost last
+
+
+def active_launch_lease() -> str | None:
+    """The launch lease ID of the innermost AEDT session open in this process, or None outside one (HF-058): what a
+    runner records as its run's lease, with or without a stop."""
+    return str(_open[-1]) if _open else None
+
+
 def launch_timeout_setting(launch_timeout_s: Any) -> int:
     """PyAEDT's ``settings.desktop_launch_timeout`` for ``launch_timeout_s``: a finite number of seconds above 0,
     rounded up, since PyAEDT keeps an int and the wait must never be shorter than asked (HF-057)."""
@@ -108,7 +117,11 @@ def aedt_session(project_path: Path | None, design: str | None, version: str = "
     (HF-058(2)). Its report is the stop's ``report`` and the lease's ``stop_report``, and the lease is not settled
     again. Without a stop, the session's own way out opens once ``release_desktop`` has returned: a signal then is
     recorded, not raised, and its deadline cuts the settle, which hands the lease over to the stop. The way out closes
-    after the settle.
+    after the settle. The stop's report names its lease (``lease``), whichever way out took it; a stop in the way out
+    whose settle ended on its own reports the lease as its record stands. The refusal to start under a stop, and a
+    stop's closed lock window, raise the stop (``stop.raise_stop``), so the run ends with its code.
+
+    While the session is open, ``active_launch_lease()`` gives its launch lease's ID (HF-058).
 
     On the way up through PyAEDT a quiesce hook, run by the stop's handler before it raises, makes PyAEDT's
     destructors no-ops and empties its desktop registry, so neither its error handler nor a freed object calls AEDT.
@@ -120,7 +133,7 @@ def aedt_session(project_path: Path | None, design: str | None, version: str = "
     if stop.current() is not None:
         log.warning("stop: %s recorded; no AEDT session starts (project %s, design %s)", stop.current().signal,
                     project_path, design)
-        raise SystemExit(stop.exit_code())
+        stop.raise_stop()
     stale = sorted(k for k in os.environ if k.startswith("PYAEDT_"))
     if stale:
         log.warning("Removing %s from the environment so PyAEDT starts its own desktop", ", ".join(stale))
@@ -138,6 +151,7 @@ def aedt_session(project_path: Path | None, design: str | None, version: str = "
         with licence_guard.launch_lease_from_env(identity, cleanup_wait_s=cleanup_wait_s, observer=scope_observer,
                                                  deadline=stop.deadline) as lease:
             held.append(lease)
+            _open.append(lease)
             hfss = None
             try:
                 from ansys.aedt.core import Hfss, settings  # lazy: the pure modules must import without PyAEDT
@@ -205,15 +219,21 @@ def aedt_session(project_path: Path | None, design: str | None, version: str = "
         else:
             log.warning("stop: the guard's lock window closed (%s); launch lease %s: the stop's outcome %s (%s)", exc,
                         held[0], report["outcome"], report["reason"])
-        raise SystemExit(stop.exit_code()) from exc
+        stop.raise_stop()
     finally:
         _put_back_tasks(saved_tasks)            # first: the way out is still open, or a stop is recorded
         for remove in removers:
             remove()
+        for i, opened in enumerate(_open):
+            if held and opened is held[0]:
+                del _open[i]
+                break
         stop.end_way_out()
         current = stop.current()
-        if current is not None and current.report is None and held and held[0].stop_report is not None:
-            current.report = held[0].stop_report    # the settle handed the lease over to the stop
+        if current is not None and current.report is None and held:
+            # The stop came in this session's way out: the settle handed the lease over to it, or ended on its own.
+            current.report = held[0].stop_report if held[0].stop_report is not None else _settled_report(held[0])
+            current.report.setdefault("lease", str(held[0]))
 
 
 def _way_out(lease: licence_guard.LaunchLease, hfss: Any) -> None:
@@ -255,11 +275,27 @@ def _stop_launch_scope(lease: licence_guard.LaunchLease) -> None:
     else:
         report = licence_guard.stop_lease_scope(lease.guard, lease, deadline=stop.deadline)
         log.info("stop: launch lease %s %s: %s", lease, report["outcome"], report["reason"])
+    report.setdefault("lease", str(lease))
     lease.stop_report = report
     current = stop.current()
     if current is not None:
         current.report = report
     lease.settled = True
+
+
+def _settled_report(lease: licence_guard.LaunchLease) -> dict:
+    """The report of a stop that came in the session's way out while the settle ended on its own (HF-059, HF-058(2)):
+    the lease as its record stands, read without the lock; the record's outcome once released, else ``held``. The stop
+    signalled nothing and released nothing itself."""
+    try:
+        rec = lease.guard.lease(lease)
+    except Exception:  # noqa: BLE001 - unreadable here: reported held, as the guard holds when in doubt
+        rec = {}
+    released = rec.get("state") == licence_guard.LEASE_RELEASED
+    return {"lease": str(lease), "outcome": rec.get("outcome") if released else "held", "killed": [], "survivors": [],
+            "scope_empty_after_s": None, "release": False, "seconds_used": 0.0,
+            "reason": "the stop came in the session's way out, after release_desktop; the settle "
+                      + ("released the lease by its own cleanup check" if released else "kept the lease held")}
 
 
 def _put_back_tasks(saved: list[str | None]) -> None:
