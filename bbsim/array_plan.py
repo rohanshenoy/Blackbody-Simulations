@@ -51,8 +51,9 @@ pyaedt_version}, bridge {repo, commit, scripts {repo-relative path: sha256 of th
 column_order_reference (null for a probe) {source, copy, sha256}, the project also its record {source, copy, sha256},
 grid {source, sha256, entries}, order, tasks [{index, frequency_ghz, label, class, l_resolution_mm (the grid entry's
 requested step, may be null), effective_l_resolution_mm (the applied one), l_step_mm (the fitted one, the lattice's
-step along l), lattice, aedt_temp {mode, template, restore, strict}}], classes [{name, indices, mem, time, qos,
-throttle}], slurm {cores, throttle, stagger {step_s, modulus}, sbatch_args, tmpdir, job_name, comment, max_array_size,
+step along l), lattice, aedt_temp {mode, template, restore, strict}}], classes [{name, indices, mem, time_asked, time
+(asked + 180 s, what Slurm is asked for), qos, throttle}], slurm {cores, throttle, stagger {step_s, modulus},
+sbatch_args, tmpdir, job_name, comment, max_array_size,
 assembly {mem, time, qos}, monitor {enabled, interval_s, time}}, incidence and expect_incidence {theta_deg, phi_deg},
 aedt {temp, launch_timeout_s}, include_jobs [{job, dataset_id, frequency_ghz, acceptance_kind, files {path: sha256},
 source_plan {path, sha256, index} or null}], licence_cap, guard_dir, jobs_root. Every path it records is absolute and
@@ -134,6 +135,7 @@ CANONICAL_EXIT_CS = ((0.0, 0.0, 1.0), (0.0, 1.0, 0.0))                  # exit_c
 ARRAY_SCRIPT = "run_frequency_array.sbatch"
 ASSEMBLY_SCRIPT = "assemble_dataset.sbatch"
 MONITOR_SCRIPT = "monitor_licences.sbatch"
+STOP_MARGIN_S = 180              # added to every class's asked time: the warning's lead plus Slurm's 60 s window (HF-059)
 MONITOR_MARGIN_S = 1800          # the monitor's default time is the plan's duration estimate plus 30 min
 # The resources the plan sets on every job itself, and the planner option that sets each: a --sbatch-arg may not set
 # them again, since sbatch would take one of the two values silently (submission refuses them too, HF-057).
@@ -644,9 +646,11 @@ def _classes(o: PlanOptions, n: int, default_throttle: int) -> tuple[list[dict],
         if "indices" not in spec:
             raise PlanError(f"{where}: indices= is required")
         entry = {"name": f"A{number}", "indices": _parse_indices(spec["indices"], n, where),
-                 "mem": _mem(spec.get("mem", mem), f"{where}: mem"), "time": spec.get("time", time),
+                 "mem": _mem(spec.get("mem", mem), f"{where}: mem"), "time_asked": spec.get("time", time),
                  "qos": _qos(spec.get("qos", qos), f"{where}: qos"), "throttle": None}
-        _seconds(entry["time"], f"{where}: time")
+        # Slurm is asked for the asked time plus the stop's margin (HF-059, HF-057); a class asked at its QOS's
+        # MaxWall is refused by Slurm once the margin is added, and the planner does not read MaxWall
+        entry["time"] = _time_text(_seconds(entry["time_asked"], f"{where}: time") + STOP_MARGIN_S)
         if "throttle" in spec:
             text = spec["throttle"]
             entry["throttle"] = _integer(int(text) if re.fullmatch(r"[0-9]{1,7}", text) else text,

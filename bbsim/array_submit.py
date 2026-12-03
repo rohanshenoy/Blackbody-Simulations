@@ -93,6 +93,7 @@ import contextlib
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import shlex
@@ -117,6 +118,8 @@ SCRIPTS = {"array": array_plan.ARRAY_SCRIPT, "monitor": array_plan.MONITOR_SCRIP
 JOB_NAME_SUFFIX = {"array": "", "monitor": "_mon", "assembly": "_asm"}
 SUBMISSIONS_LOG = "submissions.log"
 MONITOR_MEM = "1G"
+log = logging.getLogger(__name__)
+
 # The resources the plan sets on every job itself; a plan's own sbatch arguments may not set them a second time.
 PLAN_RESOURCE_OPTIONS = ("--cpus-per-task", "--mem", "--time", "--qos")
 
@@ -672,6 +675,11 @@ def submit(plan_path: Path, plan_sha256: str, what: str, *, class_name: str | No
         cores = _get(plan, "slurm", "cores")
         if isinstance(cores, bool) or not isinstance(cores, int) or cores < 1:
             raise SubmitError(f"the plan's slurm.cores {cores!r} is not a positive integer")
+        if time is not None:       # a rerun's --time is an asked time: the margin is added once, here (HF-059)
+            asked = array_plan._seconds(_resource(array_plan._seconds, time, "time"), "time")
+            time = array_plan._time_text(asked + array_plan.STOP_MARGIN_S)
+            log.info("rerun time asked %s, submitted %s (the stop's %d s margin added)",
+                     array_plan._time_text(asked), time, array_plan.STOP_MARGIN_S)
         resources = [f"--cpus-per-task={cores}",
                      f"--mem={_resource(array_plan._mem, mem if mem is not None else cls.get('mem'), 'mem')}",
                      f"--time={_resource(array_plan._seconds, time if time is not None else cls.get('time'), 'time')}",
@@ -1046,7 +1054,7 @@ def _parser() -> argparse.ArgumentParser:
     r.add_argument("sha256")
     r.add_argument("--indices", required=True, metavar="I,J", help="task indices of one class: 2,5 or 0-3")
     r.add_argument("--mem", help="replaces the class's memory (OUT_OF_MEMORY)")
-    r.add_argument("--time", help="replaces the class's time limit (TIMEOUT)")
+    r.add_argument("--time", help="replaces the class's asked time limit (TIMEOUT); 180 s is added to it")
     r.add_argument("--qos", help="replaces the class's QOS")
     t = sub.add_parser("throttle", allow_abbrev=False, help="change the throttle of one of the plan's arrays")
     t.add_argument("plan", type=Path)
