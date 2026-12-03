@@ -5,10 +5,13 @@ The *_arguments/*_kwargs builders are pure; the functions taking ``hfss`` need a
 from __future__ import annotations
 
 import inspect
-from collections.abc import Collection
+import logging
+import time
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
+from bbsim import stop
 from bbsim.config import ExcitationConfig, FarFieldConfig
 from bbsim.geometry import FaceInfo
 from bbsim.naming import (
@@ -19,6 +22,8 @@ from bbsim.naming import (
     setup_name,
 )
 from bbsim.sampling import FarFieldGrid, far_field_grid, incident_point_count
+
+log = logging.getLogger(__name__)
 
 EXIT_FACE_LIST = "outgoing"
 EXIT_CS = "outgoing_cs"
@@ -203,8 +208,72 @@ def set_total_fields(hfss: Any) -> None:
     hfss.odesign.GetModule("Solutions").EditSources(["FieldType:=", "TotalFields"])
 
 
-def solve(hfss: Any, cores: int) -> bool:
-    return bool(hfss.analyze(cores=cores))
+def _simulations_running(value: Any) -> bool:
+    """AEDT's running check read as a bool. Only a bool, or an int or float equal to 0 or 1, is accepted: a status
+    string would be truthy for ever and the poll would never end, so anything else raises, naming the value and its
+    type."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and (value == 0 or value == 1):
+        return value == 1
+    raise RuntimeError(f"AEDT's running check returned {value!r} ({type(value).__name__}), neither a bool nor 0 or 1: "
+                       f"the poll cannot tell whether the solve is running")
+
+
+def solve(hfss: Any, cores: int, *, poll_s: float = 5.0, start_poll_s: float = 2.0, start_wait_s: float = 60.0,
+          done_reads: int = 3, log_every_s: float = 300.0, sleep: Callable[[float], None] = time.sleep,
+          clock: Callable[[], float] = time.monotonic) -> bool:
+    """Start every setup of the design without blocking, then poll from the main thread until AEDT has finished.
+
+    A blocking analyze holds the main thread, and PyAEDT's plugin the GIL, for the whole solve, so no TERM or USR1
+    handler could run until it ended (HF-059). ``AnalyzeAll(False)`` hands the solve to AEDT without waiting for it,
+    and the main thread spends the poll in ``sleep``, where a handler runs within one poll. It is the design's own
+    AnalyzeAll, not PyAEDT's ``analyze``, which would swap in a custom HPC configuration and put the old one back while
+    the solve still runs: the run's ``cores`` reach AEDT through ``ANSYSEM_TASKS_PER_NODE`` in the environment its
+    desktop started with, and are only logged here (HF-060).
+
+    The running check is ``AreThereSimulationsRunning(1)``, running or pending, every read logged raw with its type.
+    The solve has started at the first truthy read, polled every ``start_poll_s`` for up to ``start_wait_s``; it has
+    finished after ``done_reads`` consecutive falsy reads, ``poll_s`` apart, so a falsy read between queued analyses
+    does not end the poll. ``stop.check()`` runs at every poll, so a stop whose SystemExit an error handler swallowed
+    still ends the run (HF-059). A solve never seen running (finished before the first read, or never started, as on a
+    licence failure) returns True after ``start_wait_s``: the runners' own checks of what was solved decide.
+    """
+    log.info("starting the analysis without blocking: the design's AnalyzeAll(False), the run's %d cores set by "
+             "ANSYSEM_TASKS_PER_NODE in the desktop's environment (HF-060)", cores)
+    called = clock()
+    hfss.odesign.AnalyzeAll(False)
+    start = clock()
+    log.info("AnalyzeAll(False) returned after %.1f s", start - called)
+    desktop = hfss.odesktop
+
+    def running(interval: float) -> bool:
+        sleep(interval)
+        stop.check()
+        value = desktop.AreThereSimulationsRunning(1)
+        log.info("running check: %r (%s)", value, type(value).__name__)
+        return _simulations_running(value)
+
+    while not running(start_poll_s):
+        if clock() - start >= start_wait_s:
+            log.warning("the solve was never seen running in %.0f s: it finished before the first read or never "
+                        "started; the run's checks of what was solved decide", clock() - start)
+            stop.check()
+            return True
+    log.info("solve started after %.1f s", clock() - start)
+    next_log = log_every_s
+    falsy = 0
+    while falsy < done_reads:
+        falsy = 0 if running(poll_s) else falsy + 1
+        elapsed = clock() - start
+        if elapsed >= next_log:
+            log.info("solve running for %.0f s", elapsed)
+            while next_log <= elapsed:
+                next_log += log_every_s
+    log.info("solve no longer running: %d consecutive reads not running, %.1f s after the start", done_reads,
+             clock() - start)
+    stop.check()
+    return True
 
 
 class SaveError(RuntimeError):
