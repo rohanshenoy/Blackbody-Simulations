@@ -93,7 +93,6 @@ import contextlib
 import hashlib
 import io
 import json
-import logging
 import os
 import re
 import shlex
@@ -118,8 +117,6 @@ SCRIPTS = {"array": array_plan.ARRAY_SCRIPT, "monitor": array_plan.MONITOR_SCRIP
 JOB_NAME_SUFFIX = {"array": "", "monitor": "_mon", "assembly": "_asm"}
 SUBMISSIONS_LOG = "submissions.log"
 MONITOR_MEM = "1G"
-log = logging.getLogger(__name__)
-
 # The resources the plan sets on every job itself; a plan's own sbatch arguments may not set them a second time.
 PLAN_RESOURCE_OPTIONS = ("--cpus-per-task", "--mem", "--time", "--qos")
 
@@ -678,8 +675,8 @@ def submit(plan_path: Path, plan_sha256: str, what: str, *, class_name: str | No
         if time is not None:       # a rerun's --time is an asked time: the margin is added once, here (HF-059)
             asked = array_plan._seconds(_resource(array_plan._seconds, time, "time"), "time")
             time = array_plan._time_text(asked + array_plan.STOP_MARGIN_S)
-            log.info("rerun time asked %s, submitted %s (the stop's %d s margin added)",
-                     array_plan._time_text(asked), time, array_plan.STOP_MARGIN_S)
+            print(f"array_submit: rerun time asked {array_plan._time_text(asked)}, submitted {time} (the stop's "
+                  f"{array_plan.STOP_MARGIN_S} s margin added)", file=sys.stderr)
         resources = [f"--cpus-per-task={cores}",
                      f"--mem={_resource(array_plan._mem, mem if mem is not None else cls.get('mem'), 'mem')}",
                      f"--time={_resource(array_plan._seconds, time if time is not None else cls.get('time'), 'time')}",

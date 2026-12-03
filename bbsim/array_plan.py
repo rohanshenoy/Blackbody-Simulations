@@ -651,6 +651,8 @@ def _classes(o: PlanOptions, n: int, default_throttle: int) -> tuple[list[dict],
         # Slurm is asked for the asked time plus the stop's margin (HF-059, HF-057); a class asked at its QOS's
         # MaxWall is refused by Slurm once the margin is added, and the planner does not read MaxWall
         entry["time"] = _time_text(_seconds(entry["time_asked"], f"{where}: time") + STOP_MARGIN_S)
+        log.info("class %s: time asked %s, submitted %s (the stop's %d s margin added)", entry["name"],
+                 entry["time_asked"], entry["time"], STOP_MARGIN_S)
         if "throttle" in spec:
             text = spec["throttle"]
             entry["throttle"] = _integer(int(text) if re.fullmatch(r"[0-9]{1,7}", text) else text,
