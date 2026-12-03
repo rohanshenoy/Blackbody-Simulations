@@ -376,7 +376,7 @@ class PlanOptions:
     order: str = "longest-first"
     max_array_size: int = frequency_grid.MAX_ENTRIES
     stagger: str = "5:8"
-    aedt_temp: str = "task"
+    aedt_temp: str = "off"
     aedt_temp_index: tuple[str, ...] = ()
     aedt_temp_restore: str | None = None
     aedt_temp_strict: bool = False
@@ -1389,12 +1389,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "default; the cluster probe records the actual one)")
     p.add_argument("--stagger", default="5:8", metavar="STEP[:MODULUS]",
                    help="each task sleeps (index mod MODULUS) x STEP seconds before it starts (default %(default)s)")
-    p.add_argument("--aedt-temp", default="task", metavar="{off,task,env,TEMPLATE}",
-                   help="AEDT's temp directory in each task (HF-057): task (default) points it at <job>/aedt_temp and "
-                        "sets it to --aedt-temp-restore at the end; a path holding {job} is task mode there, {job} "
-                        "expanding to the absolute job directory, so a /scratch/{job} template mirrors the whole "
+    p.add_argument("--aedt-temp", default="off", metavar="{off,task,env,TEMPLATE}",
+                   help="AEDT's temp directory in each task (HF-057): off (default) leaves it; task points it at "
+                        "<job>/aedt_temp and sets it to --aedt-temp-restore at the end; a path holding {job} is task mode "
+                        "there, {job} expanding to the absolute job directory, so a /scratch/{job} template mirrors the whole "
                         "/resnick/... path of the job under /scratch; env exports TMPDIR and TMP = <job>/aedt_temp "
-                        "before AEDT starts; off leaves it")
+                        "before AEDT starts")
     p.add_argument("--aedt-temp-index", action="append", default=[], metavar="INDEX=MODE",
                    help="one task's own mode, as --aedt-temp takes it, such as 3=env (repeatable)")
     p.add_argument("--aedt-temp-restore", metavar="PATH",
