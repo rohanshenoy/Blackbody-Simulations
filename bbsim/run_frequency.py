@@ -17,9 +17,10 @@ A stop (HF-059, HF-058(2)): for the length of ``main`` TERM and USR1 go through 
 ``SystemExit(143)`` or ``SystemExit(138)`` and stops the launch scope with no AEDT call. The run marks its stages
 (``STOP_STAGES``: the session marks ``launch``, then ``setup``, ``solve``, ``checkpoint`` and ``extraction``), so a
 stop names where it came. Whenever a stop is recorded, however the run ends (a stop in the way out of a run that
-finished included, with stage ``way out``), ``<job>/stopped.json`` records it: {signal, utc, deliveries, stage,
-interrupted_stage, lease, outcome, evidence, seconds_used, aedt_temp_restore_skipped, exit_code}. It is never
-``manifest.json``, which ``--from-solved`` takes for a finished job.
+finished included, with stage ``way out``; a passing plan task's way out begins before its ``done.json`` is written),
+``<job>/stopped.json`` records it: {signal, utc, deliveries, stage, interrupted_stage, lease, outcome, evidence,
+seconds_used, aedt_temp_restore_skipped, exit_code}. It is never ``manifest.json``, which ``--from-solved`` takes for
+a finished job.
 
 Plan mode, one job-array task (HF-057, OR-037, OR-045, HF-058): ``--plan PLAN --plan-sha256 HEX [--plan-index N]
 [--log-level L]`` and no other option. ``plan_preflight`` checks everything before a job directory or AEDT exists, and
@@ -1741,7 +1742,8 @@ def _main_plan(args: argparse.Namespace, cleanup: ExitStack, argv: Sequence[str]
 def _judge(task: TaskContext, dirs: JobDirs, manifest: Path) -> int:
     """The array_run check of a completed run against its plan (``bbsim.run_acceptance``), its rows logged and its
     report written, then ``done.json`` and the run's last log line. A check that does not finish, or a report that
-    cannot be written, leaves no ``done.json``: the task is incomplete, never a verdict (HF-057)."""
+    cannot be written, leaves no ``done.json``: the task is incomplete, never a verdict (HF-057). A passing check opens
+    the run's way-out window before ``done.json`` is written, so a stop after it keeps the pass (HF-059)."""
     from bbsim import run_acceptance
 
     try:
@@ -1763,6 +1765,11 @@ def _judge(task: TaskContext, dirs: JobDirs, manifest: Path) -> int:
         log.error("job failed: the solve and export completed but the array_run report was not written (%s), so "
                   "there is no %s", result.report_error, DONE_NAME)
         return 1
+    if result.passed:
+        # A passing task's way out begins before its done.json is written (HF-059): from here a first stop is recorded
+        # in stopped.json and never raised, so the exit 0 and the PASS line stand beside the passing done.json. A
+        # failing done.json opens no window, and nothing later closes this one.
+        stop.begin_way_out()
     try:
         _write_json_atomic(dirs.root / DONE_NAME, done_record(task, manifest, Path(result.report), result.passed))
     except (OSError, ValueError) as exc:
