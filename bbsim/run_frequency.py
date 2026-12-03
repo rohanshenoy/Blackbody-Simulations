@@ -74,7 +74,7 @@ from typing import Any
 import numpy as np
 
 from bbsim import aedt_temp as tempdir
-from bbsim import array_plan, dataset_v2, frequency_grid, licence_guard, stop
+from bbsim import array_plan, dataset_v2, frequency_grid, licence_guard, solve_record, stop
 from bbsim.config import RunConfig, build_config, config_to_dict, load_config
 from bbsim.dataset_record import REEXPORT_TOOL, build_dataset_record, build_dataset_record_v2, modes_record_v2
 from bbsim.dataset_v2 import DatasetV2Error
@@ -91,7 +91,8 @@ log = logging.getLogger("bbsim.run")
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 EXIT_SIGTERM = stop.EXIT_TERM   # 128 + SIGTERM, as a shell reports a process ended by it
-STOP_STAGES = ("launch", "setup", "solve", "checkpoint", "extraction", "build")   # the stages a stop can name (HF-059)
+STOP_STAGES = ("launch", "setup", "solve", "checkpoint", "extraction", "build",
+               solve_record.DELETE_STAGE)   # the stages a stop can name (HF-059); the last, inside a way out
 STOPPED_NAME = "stopped.json"   # in the job: a recorded stop, whatever the ending (HF-059)
 
 # Plan mode (HF-057): the options it takes, the variables that would attach PyAEDT to another desktop, its records
@@ -1776,11 +1777,48 @@ def _judge(task: TaskContext, dirs: JobDirs, manifest: Path) -> int:
         log.error("job failed: %s could not be written (%s); the report %s stands", DONE_NAME, exc, result.report)
         return 1
     if result.passed:
+        _delete_checkpoint_after_pass(task, dirs, manifest, Path(result.report))
         log.info("done; manifest at %s", manifest)
         return 0
     log.error("completed; acceptance FAIL (%s); manifest at %s", ", ".join(c.name for c in result.failures) or
               "the report", manifest)
     return 1
+
+
+def _delete_checkpoint_after_pass(task: TaskContext, dirs: JobDirs, manifest: Path, report: Path) -> None:
+    """A passed array task's checkpoint, deleted (OR-058, OR-055). Runs inside the way out ``_judge`` opened before the
+    passing ``done.json`` was written, and changes no verdict: ``_judge`` returns 0 whatever happens here.
+
+    First the pass is made durable, since its writers replace files without an fsync: the ``array_run`` report, the
+    manifest and the sidecar it judged, and ``done.json``, each fsynced, then their directory. A failed sync, or a stop
+    already recorded (in a session's way out, or since this window opened), keeps the checkpoint and its seal. Then
+    the stage is marked and ``solve_record.delete_checkpoint`` removes the seal, then the copy; a stop or a failure
+    there is logged by it with what it left. The run's session has exited by now: no AEDT session or launch lease is
+    started, and any unresolved launch lease stays held (HF-058(2))."""
+    try:
+        if not solve_record.checkpoint_present(dirs.root):
+            return
+        checkpoint = dirs.root / solve_record.CHECKPOINT_DIR
+        if (current := stop.current()) is not None:
+            log.warning("stop: %s was recorded before the checkpoint's delete; %s and %s are kept", current.signal,
+                        checkpoint, dirs.root / solve_record.SEAL_NAME)
+            return
+        sidecar = manifest.parent / dataset_record_name(task.cfg.project.dataset_id, task.cfg.solver.frequency_ghz)
+        try:
+            solve_record.sync_files([report, manifest, sidecar, dirs.root / DONE_NAME])
+        except OSError as exc:
+            log.error("the pass evidence could not be synced before the checkpoint's delete (%s); %s and %s are kept",
+                      exc, checkpoint, dirs.root / solve_record.SEAL_NAME)
+            return
+        if (current := stop.current()) is not None:
+            log.warning("stop: %s was recorded before the checkpoint's delete; %s and %s are kept", current.signal,
+                        checkpoint, dirs.root / solve_record.SEAL_NAME)
+            return
+        stop.mark_stage(solve_record.DELETE_STAGE)
+        solve_record.delete_checkpoint(dirs.root)
+    except Exception:  # noqa: BLE001 - a failed delete changes no verdict (OR-058); the leftover is named
+        log.exception("the checkpoint's delete failed; %s and %s may be left in place, and the task stays passed",
+                      dirs.root / solve_record.CHECKPOINT_DIR, dirs.root / solve_record.SEAL_NAME)
 
 
 def _log_system_exit(what: str, exc: SystemExit) -> None:
