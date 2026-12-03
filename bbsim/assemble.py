@@ -921,7 +921,8 @@ def _rerun_block(plan: LoadedPlan, by_class: Mapping[str, list[int]], assemblies
     names = []
     for number, (name, indices) in enumerate(sorted(by_class.items()), start=1):
         cls = classes[name]
-        mem, time, qos = str(cls.get("mem")), str(cls.get("time")), cls.get("qos")
+        # the asked time, so array_submit rerun adds the margin once; a plan without time_asked uses its stored time
+        mem, time, qos = str(cls.get("mem")), str(cls.get("time_asked", cls.get("time"))), cls.get("qos")
         if variant == "TIMEOUT":
             time = _double_time(time)
         elif variant == "OUT_OF_MEMORY":
