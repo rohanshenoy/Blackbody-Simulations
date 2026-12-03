@@ -12,9 +12,11 @@ a first signal that comes inside a session's way out (between ``begin_way_out`` 
 release is already under way, and the recorded deadline cuts its remaining waits.
 
 A stop swallowed on its way up (by an error handler that returns False for a ``SystemExit``) still ends the run:
-``check`` raises it again at bbsim's own checkpoints. ``run_main`` ends a stopped run with ``os._exit`` after
-flushing, so an ``atexit`` handler blocked on a desktop the stop has killed (PyAEDT's own) cannot hold the job past
-SIGKILL.
+``check`` raises it again at bbsim's own checkpoints, and once raised, by the handler or again by ``check`` or
+``raise_stop``, the run ends with the stop's code whatever ``main`` then returns (``ending_code``). A stop taken inside
+a way out and never raised leaves ``main``'s own code: the run it came at the end of finished. ``run_main`` ends a
+stopped run with ``os._exit`` after flushing, so an ``atexit`` handler blocked on a desktop the stop has killed
+(PyAEDT's own) cannot hold the job past SIGKILL.
 
 Handlers run in the main thread only, between bytecodes, and the module's state is only ever changed there: no lock
 is taken anywhere, since a handler that interrupted a lock's holder would wait on itself. This module imports nothing
@@ -52,7 +54,12 @@ _EXIT = {"SIGTERM": EXIT_TERM, "SIGUSR1": EXIT_USR1}
 @dataclass
 class Stop:
     """A recorded stop. ``signal``, ``utc`` and ``stage`` are the first delivery's; ``deadline`` (``time.monotonic``)
-    is the tightest of every delivery's; ``report`` is the stop's outcome, set by the licence guard's stop."""
+    is the tightest of every delivery's; ``report`` is the stop's outcome, set by the licence guard's stop.
+
+    ``stage`` is ``"way out"`` for a first delivery inside a way out, else the stage last marked. ``interrupted_stage``
+    is the stage last marked at the first delivery either way, so a way-out stop still says whose way out it was (two
+    sessions in one run). ``monotonic`` is the first delivery's ``time.monotonic``, from which the time the stop has
+    used is measured."""
 
     signal: str
     utc: str
@@ -60,6 +67,8 @@ class Stop:
     stage: str | None = None
     deliveries: list[dict] = field(default_factory=list)
     report: dict | None = None
+    interrupted_stage: str | None = None
+    monotonic: float | None = None
 
 
 class _State:
@@ -67,6 +76,7 @@ class _State:
         self.stop: Stop | None = None
         self.stage: str | None = None
         self.way_out = False
+        self.raised = False         # the stop has been raised as SystemExit at least once (ending_code)
         self.hooks: list[Callable[[], None]] = []
 
 
@@ -100,7 +110,7 @@ def _handle(signum: int, frame: Any) -> None:
     if first:
         stage = WAY_OUT_STAGE if _state.way_out else _state.stage
         current = Stop(signal=name, utc=utc, deadline=now + _BUDGET_S[name], stage=stage,
-                       deliveries=[{"signal": name, "utc": utc}])
+                       deliveries=[{"signal": name, "utc": utc}], interrupted_stage=_state.stage, monotonic=now)
         _state.stop = current
     else:
         current.deliveries.append({"signal": name, "utc": utc})
@@ -115,6 +125,7 @@ def _handle(signum: int, frame: Any) -> None:
         except Exception as exc:  # noqa: BLE001 - a hook's failure must not stop the others or the raise
             _quietly(lambda: log.warning("stop: quiesce hook %r failed: %s: %s", hook, type(exc).__name__, exc,
                                          exc_info=True))
+    _state.raised = True
     raise SystemExit(_EXIT[current.signal])
 
 
@@ -148,11 +159,34 @@ def exit_code() -> int | None:
     return None if _state.stop is None else _EXIT[_state.stop.signal]
 
 
+def raise_stop() -> NoReturn:
+    """Raise the recorded stop as ``SystemExit(exit_code())``, inside a way out too, and count it as raised for
+    ``ending_code``: for code that refuses to go on under a stop (a session that will not start). Runs no quiesce
+    hook. Without a stop it is a programming error (RuntimeError)."""
+    if _state.stop is None:
+        raise RuntimeError("raise_stop: no stop is recorded")
+    _state.raised = True
+    raise SystemExit(_EXIT[_state.stop.signal])
+
+
 def check() -> None:
     """Raise ``SystemExit(exit_code())`` when a stop is recorded and no way out is open: a stop swallowed on its way
     up still ends the run at bbsim's next checkpoint. Runs no quiesce hook."""
     if _state.stop is not None and not _state.way_out:
-        raise SystemExit(exit_code())
+        raise_stop()
+
+
+def ending_code(code: Any) -> int:
+    """The exit status of a run that ends with ``code`` (what ``main`` returned, or its ``SystemExit``'s code): the
+    stop's 143 or 138 once a recorded stop has been raised, so a stop swallowed into a return still ends the run with
+    its code; else ``code`` as ``sys.exit`` reads it (None is 0, anything not an int is 1). A stop taken inside a way out
+    and never raised leaves ``main``'s own code. The runners use it for their records and last line, ``run_main`` for
+    the process, so the three agree."""
+    if _state.stop is not None and _state.raised:
+        return _EXIT[_state.stop.signal]
+    if code is None:
+        return 0
+    return code if isinstance(code, int) else 1
 
 
 def mark_stage(name: str) -> None:
@@ -196,8 +230,14 @@ def reset() -> None:
 
 
 def _flush() -> None:
-    loggers = [logging.getLogger()] + [lg for lg in logging.Logger.manager.loggerDict.values()
-                                       if isinstance(lg, logging.Logger)]
+    """Flush every logging handler, then stdout and stderr, never raising. The loggers are a snapshot taken in one
+    call, and a walk that fails anyway (a logger made by another thread while it runs) still leaves the streams to be
+    flushed: plan mode's last line is on stdout."""
+    loggers = [logging.getLogger()]
+    try:
+        loggers += [lg for lg in list(logging.Logger.manager.loggerDict.values()) if isinstance(lg, logging.Logger)]
+    except Exception:  # noqa: BLE001
+        pass
     for logger in loggers:
         for handler in list(logger.handlers):
             try:
@@ -212,36 +252,27 @@ def _flush() -> None:
             pass
 
 
-def _exit_status(code: Any) -> int:
-    """``code`` as ``os._exit`` needs it, read as ``sys.exit`` would: None is 0, anything else not an int is printed
-    and is 1."""
-    if code is None:
-        return 0
-    if isinstance(code, int):
-        return code
-    _quietly(lambda: print(code, file=sys.stderr))
-    return 1
-
-
 def run_main(main: Callable[[], int]) -> NoReturn:
     """Run ``main`` and end the process. Without a stop, ``sys.exit`` with ``main``'s code, as before: ``atexit``
     handlers run. With a stop, flush every logging handler, stdout and stderr, then ``os._exit``, past every ``atexit``
-    handler: with ``main``'s own code when it returned (a stop taken inside a way out, after which the run finished),
-    else the stop's 143 or 138."""
-    returned = False
+    handler, with ``ending_code``: the stop's 143 or 138 once it was raised, whatever ``main`` then returned; else
+    ``main``'s own code (a stop taken inside a way out, after which the run finished). Another exception out of
+    ``main`` under a stop is printed and counts as code 1; a code that is not an int is printed, as ``sys.exit``
+    would."""
     try:
         code: Any = main()
-        returned = True
     except SystemExit as exc:
         code = exc.code
     except BaseException:
         if _state.stop is None:
             raise
         _quietly(traceback.print_exc)
-        code = None
+        code = 1
     if _state.stop is None:
         sys.exit(code)
-    status = _exit_status(code) if returned else exit_code()
+    status = ending_code(code)
+    if code is not None and not isinstance(code, int) and not _state.raised:
+        _quietly(lambda: print(code, file=sys.stderr))
     try:
         _flush()
     finally:
