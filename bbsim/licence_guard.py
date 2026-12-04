@@ -1539,7 +1539,7 @@ _REOPEN_TRIES = 8
 
 class _Handoffs(threading.local):
     """This thread's open blocks: how deeply they nest, the mask and (main thread) the TERM and USR1 handlers the
-    outermost one found, and the signals the recorder has taken since, in arrival order."""
+    outermost one found, and the signals the recorder has taken since, in arrival order, each a ``_Held``."""
 
     def __init__(self) -> None:
         self.depth = 0
@@ -1551,9 +1551,37 @@ class _Handoffs(threading.local):
 _handoffs = _Handoffs()
 
 
+class _Held(int):
+    """A signal the recorder took inside a block: its number (equal to it), and when Python took it, ``monotonic``
+    (``time.monotonic``) and ``utc``, so that the handler it is delivered to at the lift dates it from then, not from
+    the lift: the time the hold adds after that counts against a stop's deadline, as it does against Slurm's SIGKILL
+    (HF-059). Python runs the recorder only between bytecodes in the main thread, so a signal that came during a
+    native call (an AEDT call) is taken, and dated, when the call returns; one every thread blocks is never recorded,
+    and its handler dates it at the lift."""
+
+    monotonic: float
+    utc: str
+
+    def __new__(cls, signum: int, monotonic: float, utc: str) -> _Held:
+        held = super().__new__(cls, signum)
+        held.monotonic, held.utc = monotonic, utc
+        return held
+
+
 def _record_signal(signum: int, frame: Any) -> None:
-    """TERM's and USR1's handler inside a block (main thread only): the signal is kept for the outermost lift."""
-    _handoffs.recorded.append(signum)
+    """TERM's and USR1's handler inside a block (main thread only): the signal is kept for the outermost lift, with
+    when Python took it."""
+    _handoffs.recorded.append(_Held(signum, time.monotonic(), _utc(time.time())))
+
+
+def _tell_arrival(held: int) -> None:
+    """Before a recorded signal is delivered at the lift, tell the handler it goes to when Python took it, if that
+    handler takes it: a callable ``arrival`` attribute (``bbsim.stop``'s handler has one; this module never imports
+    it), called with the signal's number, its ``time.monotonic`` and its UTC. Any other handler dates it itself
+    (HF-059)."""
+    arrival = getattr(signal.getsignal(int(held)), "arrival", None)
+    if callable(arrival) and isinstance(held, _Held):
+        arrival(int(held), held.monotonic, held.utc)
 
 
 def _close(state: _Handoffs) -> tuple[Any, dict[int, Any]]:
@@ -1580,10 +1608,11 @@ def _close(state: _Handoffs) -> tuple[Any, dict[int, Any]]:
 
 def _reopen(mask: Any, handlers: Mapping[int, Any], state: _Handoffs) -> BaseException | None:
     """Undo ``_close``, in this order: put ``handlers`` back; deliver each recorded signal to this thread, once and in
-    arrival order, each made pending while blocked and taken at its own unblock, so the handler put back runs here;
-    then set ``mask``, which takes any signal still pending. Returns the first exception a handler raised (a stop's
-    ``SystemExit``), for the caller to raise. A handler that runs at any other point (a signal delivered to another
-    thread meanwhile) is caught the same way and the steps resume, so none is skipped."""
+    arrival order, each made pending while blocked and taken at its own unblock, so the handler put back runs here,
+    told first when Python took it (``_tell_arrival``); then set ``mask``, which takes any signal still pending.
+    Returns the first exception a handler raised (a stop's ``SystemExit``), for the caller to raise. A handler that
+    runs at any other point (a signal delivered to another thread meanwhile) is caught the same way and the steps
+    resume, so none is skipped."""
     todo = list(handlers.items())
     caught: BaseException | None = None
     tries = _REOPEN_TRIES + len(todo) + len(state.recorded)
@@ -1596,7 +1625,8 @@ def _reopen(mask: Any, handlers: Mapping[int, Any], state: _Handoffs) -> BaseExc
                 del todo[0]
             while state.recorded:
                 signum = state.recorded[0]
-                signal.pthread_kill(threading.get_ident(), signum)     # pending: blocked in this thread
+                _tell_arrival(signum)
+                signal.pthread_kill(threading.get_ident(), int(signum))    # pending: blocked in this thread
                 del state.recorded[0]
                 signal.pthread_sigmask(signal.SIG_UNBLOCK, (signum,))   # taken here by the handler put back
                 signal.pthread_sigmask(signal.SIG_BLOCK, (signum,))

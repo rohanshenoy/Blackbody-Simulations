@@ -98,7 +98,8 @@ class Entry:
 
     ``atime_ns`` and ``mode`` are carried for the copy, which gives each copied file and directory its source's times
     and permission bits as the legacy staging did (``shutil.copy2``); they take no part in comparing entries (a read
-    moves the access time, and a mode change moves ``ctime_ns``), and no seal binds them (OR-058)."""
+    moves the access time, and a mode change moves ``ctime_ns``), and no seal binds them. Both are required, so no
+    entry can carry a default that would copy as mode 000 dated 1970 (OR-058)."""
 
     kind: str
     size: int
@@ -107,8 +108,8 @@ class Entry:
     dev: int
     ino: int
     nlink: int
-    atime_ns: int = field(default=0, compare=False)
-    mode: int = field(default=0, compare=False)
+    atime_ns: int = field(compare=False)
+    mode: int = field(compare=False)
 
     @classmethod
     def of(cls, st: os.stat_result) -> Entry:
@@ -180,6 +181,39 @@ def _json_default(obj: Any) -> Any:
     if hasattr(obj, "tolist"):          # numpy scalars and arrays, as the manifest writes them
         return obj.tolist()
     raise TypeError(f"{type(obj).__name__} is not JSON serializable")
+
+
+def plain_data(value: Any) -> Any:
+    """``value`` as plain data, read and never written: a Mapping becomes a dict and a list, tuple or set a list, item
+    by item; str, int, float, bool and None are kept, as their plain types; anything else becomes what the manifest's
+    writer makes of it (a path's text, a numpy value's ``tolist()``, else ``str()``), so the record's JSON equals the
+    manifest's. For the values the solve record takes from AEDT: PyAEDT 1.7.0's mesh settings are ``MeshProps``, dicts
+    that hold the live app, which a deep copy cannot copy and rebuilds through an AEDT update. Here nothing is
+    deep-copied, nothing assigned and no AEDT call made (OR-058)."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return str.__str__(value)
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        return float.__float__(value)
+    if isinstance(value, Mapping):
+        return {_plain_key(key): plain_data(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [plain_data(item) for item in value]
+    if isinstance(value, Path):
+        return str(value)
+    if hasattr(value, "tolist"):        # numpy scalars and arrays, as the manifest writes them
+        return plain_data(value.tolist())
+    return str(value)
+
+
+def _plain_key(key: Any) -> Any:
+    """A Mapping's key as ``plain_data`` keeps it: the JSON key types as their plain types, anything else its str()."""
+    if key is None or isinstance(key, (str, int, float)):
+        return plain_data(key)
+    return str(key)
 
 
 def json_bytes(data: Any) -> bytes:

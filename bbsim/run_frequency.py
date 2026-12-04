@@ -460,7 +460,9 @@ def run_job(cfg: RunConfig, dirs: JobDirs, job_id: str, reference: dict | None =
     The solve is recorded before extraction (OR-058): ``prepare_and_solve`` publishes ``<job>/solved.json`` under the
     signal hold and seals the checkpoint. A record or seal not published raises ``SolveNotRecorded`` once the session
     has exited, after the run log names the failed step, the launch lease as the session left it and the kept solve;
-    a check after the sealed solve that fails names the record and the route that re-extracts it."""
+    a stop that ends the run with the record published and no seal (at the hold's lift, or in stage checkpoint) logs
+    the same line, its exit unchanged; a check after the sealed solve that fails names the record and the route that
+    re-extracts it."""
     from bbsim.session import aedt_versions
 
     t_start = time.perf_counter()
@@ -497,6 +499,21 @@ def run_job(cfg: RunConfig, dirs: JobDirs, job_id: str, reference: dict | None =
         log.error(solved_project_kept_message(staged.job_project, record=recorded.get("receipt"),
                                               failure=exc.failure, lease=_lease_text(lease_id)))
         raise
+    except SystemExit:
+        # A stop taken at the hold's lift (stage solve) or in stage checkpoint, with the receipt published: the stop's
+        # own line and stopped.json do not say where the kept solve is (OR-058). Judged by the stop's own stage, since
+        # the seal's durability marks stage extraction before prepare_and_solve returns. The exit goes on unchanged.
+        current = stop.current()
+        if (current is not None and recorded.get("receipt") is not None
+                and current.stage in ("solve", solve_record.CHECKPOINT_STAGE)):
+            try:
+                log.error(solved_project_kept_message(
+                    staged.job_project, record=recorded["receipt"], lease=_lease_text(lease_id),
+                    failure=f"a stop ({current.signal}, stage {current.stage}) ended the run before its checkpoint "
+                            "was sealed"))
+            except Exception:  # noqa: BLE001 - the line is informational; the stop's exit must not change
+                pass
+        raise
 
 
 class SolveNotRecorded(RuntimeError):
@@ -515,9 +532,10 @@ def solved_project_kept_message(job_project: Path, *, record: Mapping[str, Any] 
     """The run log's line when the run stops after a finished solve: it names the solved project and its solution
     folder, which stay in the job, and its solve record, or says there is none (OR-058).
 
-    - ``failure`` (the record or the seal not published): the solve was saved but its recovery is unverified; the
-      line names the failed step, the record if one was published, the launch lease (``lease``, as the session left
-      it) and says not to solve it again, recommending no rerun: what follows is the operator's call.
+    - ``failure`` (the record or the seal not published, or a stop before the seal): the solve was saved but its
+      recovery is unverified; the line names the failed step, the record if one was published, a record or seal on
+      disk whose publication did not complete, the launch lease (``lease``, as the session left it) and says not to
+      solve it again, recommending no rerun: what follows is the operator's call.
     - ``sealed`` (a check after the sealed solve failed): the record ``record`` {path, sha256} and the sealed
       checkpoint, and the route that re-extracts from them: for a config run (``plan`` False) the re-extraction's
       options, for an array task (``plan``) the assembler's report, which prints its line."""
@@ -526,7 +544,11 @@ def solved_project_kept_message(job_project: Path, *, record: Mapping[str, Any] 
                "are kept")
     receipt = record["path"] if record else str(job / solve_record.RECEIPT_NAME)
     if failure is not None:
-        if record:
+        seal = job / solve_record.SEAL_NAME
+        if record and os.path.lexists(seal):
+            what = (f"with its solve record {record['path']} (sha256 {record['sha256']}) and a seal {seal} whose "
+                    "publication did not complete")
+        elif record:
             what = f"with its solve record {record['path']} (sha256 {record['sha256']}) but no sealed checkpoint"
         elif os.path.lexists(receipt):
             what = f"with a solve record {receipt} whose publication did not complete, and no sealed checkpoint"
@@ -604,12 +626,14 @@ def _launch_scope(lease_id: str | None) -> dict[str, Any]:
 def solve_receipt(cfg: RunConfig, dirs: JobDirs, job_id: str, solved: SolvedContext, *,
                   environment: EnvironmentState, session: OpenSession, reference: Mapping | None,
                   plan_record: Mapping | None) -> dict[str, Any]:
-    """``<job>/solved.json`` as the solve-record design's table gives it (OR-058), with ``created_utc`` and
-    ``solve.saved_utc`` left to the publication. The blocks the manifest also has keep its names and nesting, so a
-    reader of a manifest reads a record unchanged. Built from what the run holds before the signal hold: no AEDT
-    call, and the launch lease's scope is read here, so the hold covers only the save and the publication."""
+    """The solve record (OR-058): ``<job>/solved.json``'s fields, with ``created_utc`` and ``solve.saved_utc`` left to
+    the publication. The blocks the manifest also has keep its names and nesting, so a reader of a manifest reads a
+    record unchanged. Built from what the run holds before the signal hold: no AEDT call, and the launch lease's scope
+    is read here, so the hold covers only the save and the publication. Every value is a plain snapshot
+    (``solve_record.plain_data``), equal to what the manifest writes: the values read from AEDT include PyAEDT's live
+    mesh settings, which are never deep-copied or written through."""
     ctx, lattice, grid, freq = solved.ctx, solved.lattice, solved.grid, cfg.solver.frequency_ghz
-    return {
+    return solve_record.plain_data({
         "schema": solve_record.SCHEMA,
         "created_utc": None,
         "git_commit": environment.commit,
@@ -626,9 +650,9 @@ def solve_receipt(cfg: RunConfig, dirs: JobDirs, job_id: str, solved: SolvedCont
         "solver": {"setup": solved.setup, "parametric_sweep": solved.parametric, "solution": ctx.solution,
                    "frequency_label": frequency_label(freq), "max_delta_e": cfg.solver.max_delta_e,
                    "max_passes": cfg.solver.max_passes, "cores": cfg.solver.cores,
-                   "initial_mesh_settings": {"requested": copy.deepcopy(solved.mesh_requested),
-                                             "inherited_from_base_design": copy.deepcopy(solved.mesh_inherited)},
-                   "wall_facets": copy.deepcopy(solved.wall_facets),
+                   "initial_mesh_settings": {"requested": solved.mesh_requested,
+                                             "inherited_from_base_design": solved.mesh_inherited},
+                   "wall_facets": solved.wall_facets,
                    "solved_variations": list(solved.variations)},
         "far_field": {"sphere": solved.sphere, "theta_step_deg": grid.theta_step_deg,
                       "phi_step_deg": grid.phi_step_deg, "points_per_angle": grid.points_per_angle},
@@ -636,16 +660,16 @@ def solve_receipt(cfg: RunConfig, dirs: JobDirs, job_id: str, solved: SolvedCont
                        "step_mm": list(lattice.step_mm) if lattice is not None else None,
                        "lattice_points": lattice.lattice_points if lattice is not None else None},
         "column_order_reference": _reference_block(cfg, reference),
-        "versions": copy.deepcopy(solved.versions),
-        "aedt": copy.deepcopy(session.aedt),
-        "aedt_temp": copy.deepcopy(session.aedt_temp),
+        "versions": solved.versions,
+        "aedt": session.aedt,
+        "aedt_temp": session.aedt_temp,
         "lease": session.launch_lease_id,
         "launch_scope": _launch_scope(session.launch_lease_id),
         "host": socket.gethostname(),
         "slurm": {name: os.environ.get(name) for name, _, _ in solve_record.SLURM_FIELDS},
         "solve": {"saved_utc": None},
         "checkpoint": {"seal": solve_record.SEAL_NAME},
-    }
+    })
 
 
 def _solve_recorder(cfg: RunConfig, dirs: JobDirs, job_id: str, solved: SolvedContext, *,

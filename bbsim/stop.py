@@ -3,8 +3,12 @@
 A run is stopped by Slurm in one of two ways: a scancel or the time limit's TERM, with SIGKILL ``KILL_WAIT_S`` later;
 or the array script's ``--signal=B:USR1@120`` warning, ``SIGNAL_LEAD_S`` before the time limit's TERM. The first of
 either becomes a recorded stop: {signal, utc, deadline}, one log line, and ``SystemExit(143)`` (TERM) or
-``SystemExit(138)`` (USR1, Linux's 128 + 10 as a constant, whatever this platform numbers it). The deadline is now +
-27 s after TERM and now + 117 s after USR1, ``DEADLINE_MARGIN_S`` short of the kill.
+``SystemExit(138)`` (USR1, Linux's 128 + 10 as a constant, whatever this platform numbers it). The deadline is 27 s
+after the TERM and 117 s after the USR1, ``DEADLINE_MARGIN_S`` short of the kill. A signal is dated when the handler
+runs, except one the licence guard's hold kept: the hold tells the handler (its ``arrival`` attribute) when Python
+took it, just before delivering it at the lift, so the time the hold adds after that counts against the deadline as it
+does against Slurm's kill (HF-059). Python takes a signal only between bytecodes in the main thread: one that came
+during a native call (an AEDT call) is dated when the call returned, held or not.
 
 Every later delivery is logged and only tightens the deadline (TERM after USR1: now + 27 s). It never raises, so a
 second signal cannot abort the stop halfway through the ``finally`` blocks that release the launch lease. Neither does
@@ -53,13 +57,14 @@ _EXIT = {"SIGTERM": EXIT_TERM, "SIGUSR1": EXIT_USR1}
 
 @dataclass
 class Stop:
-    """A recorded stop. ``signal``, ``utc`` and ``stage`` are the first delivery's; ``deadline`` (``time.monotonic``)
-    is the tightest of every delivery's; ``report`` is the stop's outcome, set by the licence guard's stop.
+    """A recorded stop. ``signal``, ``utc`` and ``stage`` are the first delivery's, ``utc`` dated when Python took the
+    signal (the guard's recorder, for a held one); ``deadline`` (``time.monotonic``) is the tightest of every
+    delivery's, each counted from that time; ``report`` is the stop's outcome, set by the licence guard's stop.
 
     ``stage`` is ``"way out"`` for a first delivery inside a way out, else the stage last marked. ``interrupted_stage``
     is the stage last marked at the first delivery either way, so a way-out stop still says whose way out it was (two
-    sessions in one run). ``monotonic`` is the first delivery's ``time.monotonic``, from which the time the stop has
-    used is measured."""
+    sessions in one run). ``monotonic`` is the first delivery's time as dated (``time.monotonic``), from which the time
+    the stop has used is measured."""
 
     signal: str
     utc: str
@@ -78,6 +83,7 @@ class _State:
         self.way_out = False
         self.raised = False         # the stop has been raised as SystemExit at least once (ending_code)
         self.hooks: list[Callable[[], None]] = []
+        self.arrival: tuple[int, float, str] | None = None     # told by the guard's hold for the next delivery
 
 
 _state = _State()
@@ -101,20 +107,29 @@ def _quietly(emit: Callable[[], None]) -> None:
         pass
 
 
+def _arrival(signum: int, monotonic: float, utc: str) -> None:
+    """When Python took the next delivery of ``signum`` (``time.monotonic`` and UTC): the licence guard's hold calls
+    this, as ``_handle.arrival``, just before it delivers a signal it held (HF-059). The handler takes it for that
+    delivery only, and only for the same signal; one slot, so a different signal handled in between drops it and the
+    delivery is dated when it runs."""
+    _state.arrival = (int(signum), float(monotonic), str(utc))
+
+
 def _handle(signum: int, frame: Any) -> None:
     now = time.monotonic()
+    told, _state.arrival = _state.arrival, None
+    came, utc = (told[1], told[2]) if told is not None and told[0] == signum else (now, _utc_now())
     name = _signal_name(signum)
-    utc = _utc_now()
     current = _state.stop
     first = current is None
     if first:
         stage = WAY_OUT_STAGE if _state.way_out else _state.stage
-        current = Stop(signal=name, utc=utc, deadline=now + _BUDGET_S[name], stage=stage,
-                       deliveries=[{"signal": name, "utc": utc}], interrupted_stage=_state.stage, monotonic=now)
+        current = Stop(signal=name, utc=utc, deadline=came + _BUDGET_S[name], stage=stage,
+                       deliveries=[{"signal": name, "utc": utc}], interrupted_stage=_state.stage, monotonic=came)
         _state.stop = current
     else:
         current.deliveries.append({"signal": name, "utc": utc})
-        current.deadline = min(current.deadline, now + _BUDGET_S[name])
+        current.deadline = min(current.deadline, came + _BUDGET_S[name])
     left = current.deadline - now
     _quietly(lambda: log.warning("stop: %s at %s, deadline in %.1f s", name, utc, left))
     if not first or _state.way_out:
@@ -127,6 +142,9 @@ def _handle(signum: int, frame: Any) -> None:
                                          exc_info=True))
     _state.raised = True
     raise SystemExit(_EXIT[current.signal])
+
+
+_handle.arrival = _arrival  # type: ignore[attr-defined]  # what the guard's hold calls before a held delivery
 
 
 def install() -> Callable[[], None]:
