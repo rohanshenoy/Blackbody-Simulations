@@ -234,6 +234,7 @@ def _setup_logging(logfile: Path, level: str) -> Callable[[], None]:
     root = logging.getLogger()
     previous_level = root.level
     handlers = [logging.FileHandler(logfile), logging.StreamHandler()]
+    handlers[0].addFilter(stop.clear_point_filter)     # each main-thread record moves the stop's clear point (HF-059)
     for handler in handlers:
         handler.setFormatter(logging.Formatter(LOG_FORMAT))
         root.addHandler(handler)
@@ -2667,8 +2668,9 @@ def stop_record(current: stop.Stop, aedt_temp: Mapping | None, exit_code: int) -
     """``stopped.json``, and ``run_modes``' manifest ``stop`` (HF-059): the stop's first signal and time, every
     delivery, the stage it came in and the stage it interrupted, the launch lease and its outcome as the stop's report
     gives them (null when no report exists: a signal before the lease was held), the rest of that report as evidence,
-    the seconds from the first delivery to this record, the task-mode restore the stop skipped (null when none was
-    skipped, as in off mode; its ``cfg`` is the config glob), and the run's exit code."""
+    the seconds from the stop's arrival as dated (``Stop.monotonic``, HF-059) to this record, the task-mode restore the
+    stop skipped (null when none was skipped, as in off mode; its ``cfg`` is the config glob), and the run's exit
+    code."""
     report = dict(current.report) if current.report is not None else None
     lease = report.pop("lease", None) if report is not None else None
     outcome = report.pop("outcome", None) if report is not None else None

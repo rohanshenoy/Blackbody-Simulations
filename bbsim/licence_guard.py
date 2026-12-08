@@ -144,7 +144,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -1539,49 +1539,89 @@ _REOPEN_TRIES = 8
 
 class _Handoffs(threading.local):
     """This thread's open blocks: how deeply they nest, the mask and (main thread) the TERM and USR1 handlers the
-    outermost one found, and the signals the recorder has taken since, in arrival order, each a ``_Held``."""
+    outermost one found, the signals the recorder has taken since, in arrival order, each a ``_Held``, and ``start``,
+    the hold's start (``time.monotonic``, UTC), taken before the mask changed at the outermost block or again when a
+    wait's ``_signals_open`` closes it again: a signal kept pending in the kernel through the hold arrived after it
+    (HF-059)."""
 
     def __init__(self) -> None:
         self.depth = 0
         self.mask: Any = None
         self.handlers: dict[int, Any] = {}
         self.recorded: list[int] = []
+        self.start: tuple[float, str] | None = None
 
 
 _handoffs = _Handoffs()
 
 
 class _Held(int):
-    """A signal the recorder took inside a block: its number (equal to it), and when Python took it, ``monotonic``
-    (``time.monotonic``) and ``utc``, so that the handler it is delivered to at the lift dates it from then, not from
-    the lift: the time the hold adds after that counts against a stop's deadline, as it does against Slurm's SIGKILL
-    (HF-059). Python runs the recorder only between bytecodes in the main thread, so a signal that came during a
-    native call (an AEDT call) is taken, and dated, when the call returns; one every thread blocks is never recorded,
-    and its handler dates it at the lift."""
+    """A signal the recorder took inside a block: its number (equal to it), and its arrival as dated, ``monotonic``
+    (``time.monotonic``), ``utc``, ``dated_by`` and ``seq``, so that the handler it is delivered to at the lift dates
+    it from its arrival, not from the lift: the time the hold adds counts against a stop's deadline, as it does against
+    Slurm's SIGKILL (HF-059). The recorder dates it through its handler's ``held_arrival`` attribute (``bbsim.stop``'s
+    dating pass over its arrival file, stamped by the kernel when another thread's C handler wrote the signal's byte);
+    a handler without one leaves the recorder's own time, when Python took it, and ``dated_by`` None."""
 
     monotonic: float
     utc: str
+    dated_by: str | None
+    seq: int | None
 
-    def __new__(cls, signum: int, monotonic: float, utc: str) -> _Held:
+    def __new__(cls, signum: int, monotonic: float, utc: str, dated_by: str | None = None,
+                seq: int | None = None) -> _Held:
         held = super().__new__(cls, signum)
-        held.monotonic, held.utc = monotonic, utc
+        held.monotonic, held.utc, held.dated_by, held.seq = monotonic, utc, dated_by, seq
         return held
 
 
 def _record_signal(signum: int, frame: Any) -> None:
-    """TERM's and USR1's handler inside a block (main thread only): the signal is kept for the outermost lift, with
-    when Python took it."""
-    _handoffs.recorded.append(_Held(signum, time.monotonic(), _utc(time.time())))
+    """TERM's and USR1's handler inside a block (main thread only): the signal is kept for the outermost lift, dated by
+    the handler it will be delivered to, through its ``held_arrival`` attribute (HF-059), when it has one: a dating
+    that fails is the hold's start, an early bound. Else with when Python took it."""
+    held: _Held | None = None
+    dating = getattr(_handoffs.handlers.get(signum), "held_arrival", None)
+    if callable(dating):
+        try:
+            monotonic, utc, dated_by, seq = dating(signum)
+            held = _Held(signum, monotonic, utc, dated_by, seq)
+        except Exception:  # noqa: BLE001 - dated early instead: the hold's start
+            if _handoffs.start is not None:
+                held = _Held(signum, _handoffs.start[0], _handoffs.start[1], "hold start")
+    if held is None:
+        held = _Held(signum, time.monotonic(), _utc(time.time()))
+    _handoffs.recorded.append(held)
 
 
 def _tell_arrival(held: int) -> None:
-    """Before a recorded signal is delivered at the lift, tell the handler it goes to when Python took it, if that
+    """Before a recorded signal is delivered at the lift, tell the handler it goes to its arrival as dated, if that
     handler takes it: a callable ``arrival`` attribute (``bbsim.stop``'s handler has one; this module never imports
-    it), called with the signal's number, its ``time.monotonic`` and its UTC. Any other handler dates it itself
-    (HF-059)."""
+    it), called with the signal's number, its ``time.monotonic`` and its UTC, and its ``dated_by`` and ``seq`` when the
+    recorder had them. The stop takes the next byte of that number as this delivery's and keeps the told date; any other
+    handler dates it itself (HF-059)."""
     arrival = getattr(signal.getsignal(int(held)), "arrival", None)
     if callable(arrival) and isinstance(held, _Held):
-        arrival(int(held), held.monotonic, held.utc)
+        if held.dated_by is None:
+            arrival(int(held), held.monotonic, held.utc)
+        else:
+            arrival(int(held), held.monotonic, held.utc, held.dated_by, held.seq)
+
+
+def _tell_pending(state: _Handoffs, signals: Iterable[int], told: set[int]) -> None:
+    """Read ``signal.sigpending()`` just before an unmask that delivers ``signals``: each stop signal pending there,
+    which the recorder never took, arrived after the hold's start, and its handler is told that date (``hold start``)
+    through its ``arrival`` attribute, once per signal number in one lift (HF-059). Main thread only: elsewhere no
+    handler runs on this thread's unmask. Read before a redelivery's ``pthread_kill``, never between it and the
+    unblock, so the redelivery's own pending signal is never read as the kernel's."""
+    if state.start is None or threading.current_thread() is not threading.main_thread():
+        return
+    pending = signal.sigpending()
+    for signum in signals:
+        if signum in pending and signum not in told:
+            told.add(signum)
+            arrival = getattr(signal.getsignal(signum), "arrival", None)
+            if callable(arrival):
+                arrival(signum, state.start[0], state.start[1], "hold start", None)
 
 
 def _close(state: _Handoffs) -> tuple[Any, dict[int, Any]]:
@@ -1589,6 +1629,7 @@ def _close(state: _Handoffs) -> tuple[Any, dict[int, Any]]:
     the mask and the handlers found. A handler set outside Python (``getsignal`` None) cannot be put back, so it is
     left in place and the mask alone holds its signal. A failure puts back what was changed: CPython runs a pending
     handler after ``pthread_sigmask`` has changed the mask, so the mask is read first and changed inside the ``try``."""
+    state.start = (time.monotonic(), _utc(time.time()))    # the hold's start, before the mask changes (HF-059)
     found = signal.pthread_sigmask(signal.SIG_BLOCK, ())    # read only: a handler raising here has changed nothing
     swapped: dict[int, Any] = {}
     try:
@@ -1607,15 +1648,19 @@ def _close(state: _Handoffs) -> tuple[Any, dict[int, Any]]:
 
 
 def _reopen(mask: Any, handlers: Mapping[int, Any], state: _Handoffs) -> BaseException | None:
-    """Undo ``_close``, in this order: put ``handlers`` back; deliver each recorded signal to this thread, once and in
-    arrival order, each made pending while blocked and taken at its own unblock, so the handler put back runs here,
-    told first when Python took it (``_tell_arrival``); then set ``mask``, which takes any signal still pending.
+    """Undo ``_close``, in this order: put ``handlers`` back; tell each recorded signal's arrival to the handler it goes
+    to, all of them first, in arrival order (``_tell_arrival``); deliver each recorded signal to this thread, once and
+    in arrival order, each made pending while blocked and taken at its own unblock, so the handler put back runs here;
+    then set ``mask``, which takes any signal still pending. Before each redelivery's ``pthread_kill`` and before the
+    mask is set, a stop signal pending in the kernel is told as arrived at the hold's start (``_tell_pending``, HF-059).
     Returns the first exception a handler raised (a stop's ``SystemExit``), for the caller to raise. A handler that
     runs at any other point (a signal delivered to another thread meanwhile) is caught the same way and the steps
     resume, so none is skipped."""
     todo = list(handlers.items())
     caught: BaseException | None = None
     tries = _REOPEN_TRIES + len(todo) + len(state.recorded)
+    told: list[int] = []                    # the recorded signals told, by identity
+    pending_told: set[int] = set()          # the signal numbers told as pending in the kernel
     for _ in range(tries):
         try:
             signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
@@ -1623,9 +1668,13 @@ def _reopen(mask: Any, handlers: Mapping[int, Any], state: _Handoffs) -> BaseExc
                 signum, handler = todo[0]
                 signal.signal(signum, handler)
                 del todo[0]
+            for held in list(state.recorded):
+                if not any(held is done for done in told):
+                    told.append(held)
+                    _tell_arrival(held)
             while state.recorded:
                 signum = state.recorded[0]
-                _tell_arrival(signum)
+                _tell_pending(state, (int(signum),), pending_told)
                 signal.pthread_kill(threading.get_ident(), int(signum))    # pending: blocked in this thread
                 del state.recorded[0]
                 signal.pthread_sigmask(signal.SIG_UNBLOCK, (signum,))   # taken here by the handler put back
@@ -1638,6 +1687,7 @@ def _reopen(mask: Any, handlers: Mapping[int, Any], state: _Handoffs) -> BaseExc
         log.error("signal handoff: the TERM and USR1 handlers or recorded signals could not be put back after %d "
                   "tries; %d recorded signal(s) not delivered", tries, len(state.recorded))
     try:
+        _tell_pending(state, [s for s in _STOP_SIGNALS if s not in mask], pending_told)
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     except BaseException as exc:                # noqa: BLE001 - a pending signal's handler; the mask is set
         if caught is None:
@@ -1692,11 +1742,13 @@ def _signals_blocked() -> _SignalBlock:
     The block is ``signal.pthread_sigmask``, which holds a signal for this thread only: another thread that leaves TERM
     unblocked can still be handed a process-directed one, and Python then runs the handler in the main thread. So in
     the main thread the outermost block also puts a recorder in place of the TERM and USR1 handlers; its lift puts
-    them back, delivers each recorded signal once, in arrival order, then unblocks. SIG_DFL and SIG_IGN keep their
-    meaning, since the recorded signal is delivered under them. Blocks nest: an inner one sets back the mask it found
-    and delivers nothing; only the outermost delivers, and after any exit the mask and handlers are those found before
-    it. Outside the main thread ``signal.signal`` is not allowed and Python runs no handler, so there the mask alone
-    holds the signal. Blocks are lifted in the reverse order of their making."""
+    them back, delivers each recorded signal once, in arrival order, then unblocks. Each keeps its arrival as dated:
+    the recorder's (stamped by the kernel when another thread took it), or the hold's start for one every thread
+    blocked, pending in the kernel until the lift (HF-059). SIG_DFL and SIG_IGN keep their meaning, since the recorded
+    signal is delivered under them. Blocks nest: an inner one sets back the mask it found and delivers nothing; only
+    the outermost delivers, and after any exit the mask and handlers are those found before it. Outside the main
+    thread ``signal.signal`` is not allowed and Python runs no handler, so there the mask alone holds the signal.
+    Blocks are lifted in the reverse order of their making."""
     return _SignalBlock()
 
 
