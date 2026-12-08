@@ -15,9 +15,10 @@ recorded and, by ``--aedt-temp``, pointed at the job (``bbsim.aedt_temp``); ``ma
 
 A stop (HF-059, HF-058(2)): for the length of ``main`` TERM and USR1 go through ``bbsim.stop``, which raises
 ``SystemExit(143)`` or ``SystemExit(138)`` and stops the launch scope with no AEDT call. The run marks its stages
-(``STOP_STAGES``: the session marks ``launch``, then ``setup``, ``solve``, ``checkpoint`` and ``extraction``), so a
-stop names where it came. Whenever a stop is recorded, however the run ends (a stop in the way out of a run that
-finished included, with stage ``way out``; a passing plan task's way out begins before its ``done.json`` is written),
+(``STOP_STAGES``: a re-extraction from a solve record marks ``copy`` first; the session marks ``launch``, then
+``setup``, ``solve``, ``checkpoint`` and ``extraction``), so a stop names where it came. Whenever a stop is recorded,
+however the run ends (a stop in the way out of a run that finished included, with stage ``way out``; a passing plan
+task's way out begins before its ``done.json`` is written),
 ``<job>/stopped.json`` records it: {signal, utc, deliveries, stage, interrupted_stage, lease, outcome, evidence,
 seconds_used, aedt_temp_restore_skipped, exit_code, solve_record}, the last the run's published solve record {path,
 sha256} or null. It is never ``manifest.json``, which ``--from-solved`` takes for a finished job.
@@ -27,6 +28,15 @@ checked save and the publication of ``<job>/solved.json`` (``bbsim.solve_record`
 the saved ``.aedt`` and its whole ``.aedtresults`` are copied into ``<job>/checkpoint/`` and sealed
 (``solve_record.make_checkpoint``), and stage ``extraction`` is marked right after the seal is durable. A record or
 seal not published stops the run before extraction with the solve kept (``SolveNotRecorded``).
+
+A re-extraction from a solve record (OR-058, HF-059), ``run_from_record``, is the core both re-extraction routes
+share: given the source's receipt and seal as the route read them once, it refuses before any copy what the record,
+the configuration and this installation can refuse (``check_record_before_copy``); in stage ``copy``, before any AEDT
+session, it publishes the two evidence copies and stages the sealed checkpoint into the new job's empty ``project/``,
+verified against the seal (``stage_from_record``); the session's versions must be the record's; the reopen checks run
+in stage ``setup`` (``prepare_from_record``); and ``extract_and_write`` marks the reuse in the manifest only
+(``solver.solve_record``), so the sidecar's keys are a fresh run's. It never solves, never reads
+``<source job>/project/`` and writes nothing in the source.
 
 Plan mode, one job-array task (HF-057, OR-037, OR-045, HF-058): ``--plan PLAN --plan-sha256 HEX [--plan-index N]
 [--log-level L]`` and no other option. ``plan_preflight`` checks everything before a job directory or AEDT exists, and
@@ -66,6 +76,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -97,7 +108,7 @@ log = logging.getLogger("bbsim.run")
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 EXIT_SIGTERM = stop.EXIT_TERM   # 128 + SIGTERM, as a shell reports a process ended by it
-STOP_STAGES = ("launch", "setup", "solve", "checkpoint", "extraction", "build",
+STOP_STAGES = ("copy", "launch", "setup", "solve", "checkpoint", "extraction", "build",
                solve_record.DELETE_STAGE)   # the stages a stop can name (HF-059); the last, inside a way out
 STOPPED_NAME = "stopped.json"   # in the job: a recorded stop, whatever the ending (HF-059)
 
@@ -1029,7 +1040,7 @@ def _write_reference_evidence(scratch: Path, reference: Mapping, raw: Mapping[in
 def extract_and_write(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, solved: SolvedContext, t_start: float,
                       reference: dict | None = None, reexport: dict | None = None, *,
                       environment: EnvironmentState, session: OpenSession | None = None,
-                      plan_record: Mapping | None = None) -> Path:
+                      plan_record: Mapping | None = None, reuse: Mapping | None = None) -> Path:
     """Extract every polarization into memory, check, then write the CSVs, the manifest and the sidecar.
 
     Order (HF-052): both polarizations are extracted and checked for finite values; under
@@ -1040,7 +1051,10 @@ def extract_and_write(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sol
     the job's start on ``time.perf_counter``. ``environment`` is the code checkout's state, which the caller read
     before the session: this runs after the licensed solve, so it never reads git itself. ``session``'s records go
     into the manifest, and its ``before_write`` runs after the last AEDT call (HF-057). ``plan_record`` (plan mode)
-    is the manifest's ``plan`` block {path, sha256, index}; a single run records none. Returns the manifest path.
+    is the manifest's ``plan`` block {path, sha256, index}; a single run records none. ``reuse`` (a re-extraction from
+    a solve record, ``run_from_record``; OR-058) is the manifest's ``solver.solve_record`` block, with
+    ``solver.reused_solution`` its ``source_job``; it goes into the manifest only, so the sidecar is built as a fresh
+    run's, and it never comes with ``reexport``. Returns the manifest path.
     """
     from bbsim.convergence import qualify
     from bbsim.extract import RIM_BAND_REL, evaluate_exit_powers, extract_far_field, extract_waveguide
@@ -1051,6 +1065,9 @@ def extract_and_write(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sol
     schema = cfg.output.schema
     if schema == 1 and reexport is not None:
         raise ValueError("a re-export record applies to schema 2 only; this run writes schema 1")
+    if reexport is not None and reuse is not None:
+        raise ValueError("a run reuses a solve either by --from-solved (reexport) or from its solve record (reuse), "
+                         "never both")
     check_before_aedt(cfg, reference)   # pure; repeated here for callers that did not come through run_job
     if schema == 2:
         _require_v2_exit_face(cfg, solved)   # every path in, a --from-solved context included
@@ -1164,6 +1181,9 @@ def extract_and_write(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sol
                                             for e, q in qualification.items()}}
     if reexport is not None:
         solver["reused_solution"] = reexport.get("source_job")
+    if reuse is not None:   # the manifest only: the sidecar's builders never read it (OR-058)
+        solver["reused_solution"] = reuse["source_job"]
+        solver["solve_record"] = dict(reuse)
     exit_field = {"manual": cfg.exit_field.manual, "resolution_mm": list(cfg.exit_field.resolution_mm),
                   "step_mm": list(lattice.step_mm) if lattice is not None else None,
                   "points_in_si": True, "field_in_ref_cs": False, "coordinate_system": EXIT_CS,
@@ -1490,6 +1510,511 @@ def run_from_solved(source: SourceJob, dirs: JobDirs, job_id: str, reference: di
         solved = prepare_from_solved(source, dirs, job_id, session.hfss, staged)
         return extract_and_write(cfg, dirs, job_id, session.hfss, solved, t_start, reference, reexport,
                                  environment=environment, session=session)
+
+
+# --- a re-extraction from a solve record: the core both routes share, no solve (OR-058, HF-059) ---------------------
+#
+# A route reads the source's receipt and seal once (``solve_record.read_source_evidence``), runs its own checks (the
+# source lease among them) before its job exists, and hands the evidence to ``run_from_record``. This path reads the
+# source's evidence and its ``checkpoint/`` only: never ``<source job>/project/``, and it writes nothing in the source.
+
+class RecordRefused(ValueError):
+    """A re-extraction from a solve record refused (OR-058). ``stage`` says where: ``before copy`` (the record, the
+    configuration or this installation cannot re-extract it; nothing written), ``copy`` (the checkpoint or its private
+    copy is not what the seal binds), ``launch`` (the session's versions are not the record's) or ``setup`` (the
+    reopened project is not what the record binds). ``reason`` is the refusal's text. Nothing is solved, and the source
+    is never written."""
+
+    def __init__(self, stage: str, reason: str):
+        super().__init__(f"re-extraction refused in stage {stage}: {reason}")
+        self.stage = stage
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class StagedRecord:
+    """A solve record's checkpoint staged into a new job (OR-058). ``staged`` is the solve's staging as the record
+    gives it, with ``job_project`` the new job's private copy; ``results`` is the copy's ``.aedtresults`` and
+    ``results_id`` its device and inode as verified; ``receipt_copy`` and ``seal_copy`` are the evidence copies in the
+    job; ``inventory_sha256`` and ``aedt_sha256`` are the seal's, found true of the copy."""
+
+    staged: StagedProject
+    results: Path
+    results_id: tuple[int, int]
+    receipt_copy: Path
+    seal_copy: Path
+    inventory_sha256: str
+    aedt_sha256: str
+
+    @property
+    def job_project(self) -> Path:
+        """The new job's private copy of the ``.aedt``, which AEDT opens."""
+        return self.staged.job_project
+
+
+# The record's fields the core reads: an absent one refuses before the copy.
+_RECORD_FIELDS = (("git_commit",), ("environment_state",), ("versions",), ("host",), ("slurm",), ("aedt",),
+                  ("lease",), ("job", "root"), ("job", "solve_time_s"), ("solve", "saved_utc"),
+                  ("project", "source_path"), ("project", "source_sha256"), ("project", "job_copy"),
+                  ("project", "job_copy_sha256_before_run"), ("project", "dataset_id_record"),
+                  ("project", "base_design"), ("project", "run_design"), ("geometry", "material"),
+                  ("excitation", "plane_wave"), ("solver", "setup"), ("solver", "parametric_sweep"),
+                  ("solver", "solution"), ("solver", "wall_facets"),
+                  ("solver", "initial_mesh_settings", "requested"),
+                  ("solver", "initial_mesh_settings", "inherited_from_base_design"),
+                  ("solver", "solved_variations"), ("far_field", "sphere"), ("far_field", "theta_step_deg"),
+                  ("far_field", "phi_step_deg"), ("far_field", "points_per_angle"),
+                  ("excitation", "incident_phi_deg"), ("excitation", "incident_theta_deg"), ("exit_field",))
+
+_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+_VARIATION = re.compile(rf"\s*{_NAME}='[^']*'(?:\s+{_NAME}='[^']*')*\s*")
+_ASSIGNMENT = re.compile(rf"({_NAME})='([^']*)'")
+
+
+def _record_value(receipt: Mapping[str, Any], *keys: str) -> Any:
+    """``receipt[k1][k2]...``, or a refusal before the copy naming the absent field."""
+    value: Any = receipt
+    for key in keys:
+        if not isinstance(value, Mapping) or key not in value:
+            raise RecordRefused("before copy", f"the solve record has no {'.'.join(keys)}")
+        value = value[key]
+    return value
+
+
+def _canonical_value(value: str) -> str:
+    try:
+        number = float(value)
+    except ValueError:
+        return value
+    return repr(number) if math.isfinite(number) else value
+
+
+def canonical_variation(text: Any) -> tuple[tuple[str, str], ...] | None:
+    """A solved variation's assignments sorted by name, a numeric value as its number, so ``Ephi='1'``,
+    `` Ephi='1' `` and ``Ephi='1.0'`` are one variation (OR-058). None for anything else: not a string, empty, not
+    space-separated ``name='value'`` pairs, or a name given twice."""
+    if not isinstance(text, str) or not _VARIATION.fullmatch(text):
+        return None
+    pairs = _ASSIGNMENT.findall(text)
+    names = [name for name, _ in pairs]
+    if len(set(names)) != len(names):
+        return None
+    return tuple(sorted((name, _canonical_value(value)) for name, value in pairs))
+
+
+def _canonical_variations(values: Any, whose: str, problems: list[str]) -> dict[tuple, list[str]]:
+    """{canonical variation: the strings of ``values`` that give it}; malformed and repeated ones are added to
+    ``problems``, named as given."""
+    found: dict[tuple, list[str]] = {}
+    if not isinstance(values, (list, tuple)):
+        problems.append(f"{whose} solved variations {values!r} are not a list")
+        return found
+    for text in values:
+        canonical = canonical_variation(text)
+        if canonical is None:
+            problems.append(f"{whose} variation {text!r} is malformed")
+        else:
+            found.setdefault(canonical, []).append(text)
+    problems += [f"{whose} variation {texts[0]!r} is a duplicate (given as {texts})" for texts in found.values()
+                 if len(texts) > 1]
+    return found
+
+
+def variation_problems(observed: Any, recorded: Any) -> list[str]:
+    """How AEDT's solved variations ``observed`` differ from the record's ``recorded``, compared as canonical
+    assignments in any order: malformed, duplicate, missing or extra ones (OR-058). Empty when they agree."""
+    problems: list[str] = []
+    want = _canonical_variations(recorded, "the record's", problems)
+    got = _canonical_variations(observed, "AEDT's", problems)
+    problems += [f"the record's variation {texts[0]!r} is missing from AEDT's" for c, texts in want.items()
+                 if c not in got]
+    problems += [f"AEDT's variation {texts[0]!r} is extra: the record has none such" for c, texts in got.items()
+                 if c not in want]
+    return problems
+
+
+def _same_release(recorded: Any, release: Any) -> bool:
+    """The record's AEDT version is of the configured release: equal to it, or the release with one numeric part
+    more (``2025.2.0`` for ``2025.2``, as AEDT's GetVersion gives it)."""
+    if not isinstance(recorded, str) or not isinstance(release, str) or not release:
+        return False
+    head, _, last = recorded.rpartition(".")
+    return recorded == release or (head == release and last.isdigit())
+
+
+def _recorded_dataset(receipt: Mapping[str, Any]) -> tuple[str | None, Path | None]:
+    """The record's ``project.dataset_id_record`` as (dataset id, record path)."""
+    record = _record_value(receipt, "project", "dataset_id_record")
+    if not isinstance(record, Mapping) or "dataset_id" not in record or "path" not in record:
+        raise RecordRefused("before copy", f"the solve record's project.dataset_id_record {record!r} is not "
+                                           "{path, dataset_id}")
+    return record["dataset_id"], Path(record["path"]) if record["path"] else None
+
+
+def check_record_before_copy(evidence: solve_record.SourceEvidence, cfg: RunConfig, reference: Mapping | None
+                             ) -> None:
+    """What a re-extraction refuses before anything is copied or AEDT starts (OR-058). Each refusal is a
+    ``RecordRefused`` in stage ``before copy``. Reads nothing but the evidence already read, and writes nothing.
+
+    Refused, in order:
+    - a seal that does not bind the receipt read;
+    - what ``check_before_aedt`` refuses;
+    - a record without a field the core reads, or with a ``job.solve_time_s`` that is not a number of seconds;
+    - a record whose run design, setup, sphere or incidence grids are not those ``cfg`` derives
+      (``_check_source_records``), or whose solution, base design or dataset differ;
+    - a gap that is not vacuum;
+    - recorded solved variations that are malformed, repeated or lack a polarization of the run;
+    - a seal whose project is not the record's ``project.job_copy`` by name;
+    - an installed PyAEDT that is not the record's;
+    - a configured AEDT release that is not the release of the record's AEDT.
+
+    The last two are known without a session, so they are checked under either schema, with or without a reference.
+    The routes check the rest before this: the source lease, the config's and the reference's identity with the
+    solve's, and the checkout."""
+    from bbsim.hfss_setup import missing_polarizations
+    from bbsim.session import pyaedt_version
+
+    receipt, seal = evidence.receipt, evidence.seal
+    if seal.get("receipt", {}).get("sha256") != evidence.receipt_sha256:
+        raise RecordRefused("before copy",
+                            f"the seal does not bind the receipt read (sha256 {evidence.receipt_sha256})")
+    try:
+        check_before_aedt(cfg, reference)
+    except ValueError as exc:
+        raise RecordRefused("before copy", str(exc)) from exc
+    for keys in _RECORD_FIELDS:
+        _record_value(receipt, *keys)
+    solve_s = receipt["job"]["solve_time_s"]
+    if isinstance(solve_s, bool) or not isinstance(solve_s, (int, float)) or not math.isfinite(solve_s) \
+            or solve_s < 0:
+        raise RecordRefused("before copy", f"the solve record's job.solve_time_s {solve_s!r} is not a number of "
+                                           "seconds")
+    try:
+        _check_source_records(cfg, receipt)
+    except ValueError as exc:
+        raise RecordRefused("before copy", f"the solve record does not fit this configuration: {exc}") from exc
+    recorded_id, _ = _recorded_dataset(receipt)
+    derived = {("solver", "solution"): last_adaptive_solution(cfg.solver.frequency_ghz),
+               ("project", "base_design"): cfg.project.design}
+    differ = [f"{'.'.join(keys)}: recorded {receipt[keys[0]][keys[1]]!r}, derived {value!r}"
+              for keys, value in derived.items() if receipt[keys[0]][keys[1]] != value]
+    if recorded_id is not None and recorded_id != cfg.project.dataset_id:
+        differ.append(f"project.dataset_id_record gives {recorded_id!r}, the config {cfg.project.dataset_id!r}")
+    if differ:
+        raise RecordRefused("before copy", "the solve record names what this configuration would not reproduce: "
+                                           + "; ".join(differ))
+    material = receipt["geometry"]["material"]
+    if not isinstance(material, str) or not is_vacuum(material):
+        raise RecordRefused("before copy", f"the solve record's gap {vacuum_refusal(material)}")
+    problems: list[str] = []
+    recorded = receipt["solver"]["solved_variations"]
+    _canonical_variations(recorded, "the record's", problems)
+    if not problems:
+        missing = missing_polarizations(recorded, cfg.output.polarizations)
+        if missing:
+            problems.append(f"the record's solved variations {recorded} lack Ephi={missing}")
+    if problems:
+        raise RecordRefused("before copy", "; ".join(problems))
+    job_copy = receipt["project"]["job_copy"]
+    if not isinstance(job_copy, str) or Path(job_copy).name != seal["project"]["aedt"]:
+        raise RecordRefused("before copy", f"the seal's project {seal['project']['aedt']!r} is not the record's "
+                                           f"project.job_copy {job_copy!r} by name")
+    versions = receipt["versions"]
+    if not (isinstance(versions, Mapping) and isinstance(versions.get("pyaedt"), str)
+            and isinstance(versions.get("aedt"), str)):
+        raise RecordRefused("before copy", f"the solve record's versions {versions!r} do not name AEDT and PyAEDT")
+    try:
+        installed = pyaedt_version()
+    except ImportError as exc:
+        raise RecordRefused("before copy", f"PyAEDT cannot be imported ({exc}), so it cannot be checked against the "
+                                           f"record's {versions['pyaedt']!r}") from exc
+    if installed != versions["pyaedt"]:
+        raise RecordRefused("before copy", f"the installed PyAEDT {installed!r} is not the record's "
+                                           f"{versions['pyaedt']!r}")
+    if not _same_release(versions["aedt"], cfg.project.aedt_version):
+        raise RecordRefused("before copy", f"the configured AEDT release {cfg.project.aedt_version!r} is not the "
+                                           f"release of the record's AEDT {versions['aedt']!r}")
+
+
+def _listing(items: Sequence[str], limit: int = 8) -> str:
+    more = len(items) - limit
+    return "; ".join(items[:limit]) + (f"; and {more} more" if more > 0 else "")
+
+
+def stage_from_record(evidence: solve_record.SourceEvidence, dirs: JobDirs) -> StagedRecord:
+    """Stage the record's sealed checkpoint into the new job, in stage ``copy`` and before any AEDT session, so a stop
+    here holds no lease (OR-058, HF-059).
+
+    The receipt and seal bytes the route read are published first, unchanged and exclusively, as
+    ``source_solve_record.json`` and ``source_solve_checkpoint.json``. The source's ``checkpoint/`` is then checked
+    against the seal by structure alone (``verify_tree`` without reading a byte) and walked, and its ``.aedt`` and
+    ``.aedtresults`` are copied into the job's empty ``project/`` under the sealed names, each checkpoint file read
+    once and hashed as it is copied (``copy_tree``): the copied digests must be the seal's, file for file, both ways.
+    Then the private copy is read back against the seal (``verify_tree``), and no copied file may share a device and
+    inode with the checkpoint.
+
+    Any failure, an ``OSError`` included, is ``RecordRefused`` in stage ``copy``. Nothing written is removed: the
+    job's evidence copies exist and its ``project/`` is no longer empty, so the job is never resumed into a complete
+    copy, and a retry is a new job from the original record. Reads ``<source job>/checkpoint/`` only; writes nothing
+    in the source."""
+    stop.mark_stage("copy")
+    seal, receipt = evidence.seal, evidence.receipt
+    aedt, results = seal["project"]["aedt"], seal["project"]["results"]
+    recorded_id, record = _recorded_dataset(receipt)
+    staged = StagedProject(source=Path(receipt["project"]["source_path"]),
+                           source_sha=receipt["project"]["source_sha256"], job_project=dirs.project / aedt,
+                           job_sha=receipt["project"]["job_copy_sha256_before_run"], recorded_id=recorded_id,
+                           record=record)
+    checkpoint = Path(evidence.job_root) / solve_record.CHECKPOINT_DIR
+    receipt_copy, seal_copy = dirs.root / solve_record.RECEIPT_COPY_NAME, dirs.root / solve_record.SEAL_COPY_NAME
+    try:
+        if os.listdir(dirs.project):
+            raise RecordRefused("copy", f"{dirs.project} is not empty: a checkpoint is staged only into a new job")
+        for path, data, digest in ((receipt_copy, evidence.receipt_bytes, evidence.receipt_sha256),
+                                   (seal_copy, evidence.seal_bytes, evidence.seal_sha256)):
+            if solve_record.publish_bytes(path, data) != digest:
+                raise RecordRefused("copy", f"{path} does not hash to the bytes read from the source")
+        solve_record.verify_tree(checkpoint, seal, hashes=False)
+        inventory, problems = solve_record.walk(checkpoint)
+        if problems:
+            raise RecordRefused("copy", f"{checkpoint}: {_listing(problems)}")
+        log.info("staging %s (%d files, %d bytes, sealed in %s) into %s", checkpoint, seal["totals"]["files"],
+                 seal["totals"]["bytes"], solve_record.SEAL_NAME, dirs.project)
+        copied = solve_record.copy_tree(checkpoint, dirs.project, inventory)
+        sealed = {f["path"]: (f["size"], f["sha256"]) for f in seal["files"]}
+        differ = [f"{rel}: copied {copied.get(rel)}, sealed {sealed.get(rel)}"
+                  for rel in sorted(set(sealed) | set(copied)) if copied.get(rel) != sealed.get(rel)]
+        if differ:
+            raise RecordRefused("copy", f"{checkpoint} does not match its seal as it was copied: {_listing(differ)}")
+        tree = solve_record.verify_tree(dirs.project, seal)
+        found, problems = solve_record.walk(dirs.project)
+        sources = {(e.dev, e.ino) for e in inventory.values() if e.kind == "file"}
+        problems += [f"{rel} shares its device and inode with the checkpoint" for rel, e in sorted(found.items())
+                     if e.kind == "file" and (e.dev, e.ino) in sources]
+        if results not in found:
+            problems.append(f"{results} is missing")
+        if problems:
+            raise RecordRefused("copy", f"{dirs.project} is not a private copy of the checkpoint: {_listing(problems)}")
+    except RecordRefused:
+        raise
+    except (solve_record.SolveRecordError, OSError) as exc:
+        raise RecordRefused("copy", f"{type(exc).__name__}: {exc}; what was written stays in {dirs.root}, and the "
+                                    "copy is never taken as complete") from exc
+    log.info("staged %s and read it back against the seal (%d files, %d bytes; inventory sha256 %s)",
+             staged.job_project, tree.files, tree.bytes, tree.inventory_sha256)
+    return StagedRecord(staged=staged, results=dirs.project / results,
+                        results_id=(found[results].dev, found[results].ino), receipt_copy=receipt_copy,
+                        seal_copy=seal_copy, inventory_sha256=tree.inventory_sha256, aedt_sha256=seal["aedt_sha256"])
+
+
+def _recorded_lattice_problems(recorded: Any, lattice: Any) -> list[str]:
+    """How the reopened exit lattice differs from the record's ``exit_field`` {grid, step_mm, lattice_points}: both
+    absent, or both present with the y_e and z_e bounds within the runner's node tolerance of the step
+    (``array_plan.node_tol_mm``), the steps within ``dataset_v2.NODE_TOL`` of the recorded ones, and the node counts
+    and the number of points exact (OR-058)."""
+    grid = recorded.get("grid") if isinstance(recorded, Mapping) else None
+    if grid is None and lattice is None:
+        return []
+    if grid is None:
+        return [f"the record has no exit lattice, and the reopened exit face gives {list(lattice.counts)} nodes"]
+    if lattice is None:
+        return ["the record has an exit lattice, and the reopened run exports none"]
+    try:
+        lo = [float(grid[axis]["min"]) * 1e3 for axis in ("y_e", "z_e")]
+        hi = [float(grid[axis]["max"]) * 1e3 for axis in ("y_e", "z_e")]
+        counts = [grid[axis]["count"] for axis in ("y_e", "z_e")]
+        step = [float(v) for v in recorded["step_mm"]]
+        points = recorded["lattice_points"]
+        if len(step) != 3 or not all(type(n) is int for n in [*counts, points]):
+            raise ValueError("not three steps and whole counts")
+    except (KeyError, TypeError, ValueError) as exc:
+        return [f"the record's exit lattice {dict(recorded)!r} is malformed ({exc})"]
+    problems = []
+    for i, axis in enumerate((1, 2)):
+        name, tol = ("y_e", "z_e")[i], array_plan.node_tol_mm(step[axis])
+        if not (abs(lattice.lo_mm[axis] - lo[i]) <= tol and abs(lattice.hi_mm[axis] - hi[i]) <= tol):
+            problems.append(f"the reopened lattice spans {lattice.lo_mm[axis]!r} to {lattice.hi_mm[axis]!r} mm along "
+                            f"{name}, the record's {lo[i]!r} to {hi[i]!r} mm (tolerance {tol!r} mm)")
+        if not abs(lattice.step_mm[axis] - step[axis]) <= dataset_v2.NODE_TOL * step[axis]:
+            problems.append(f"the reopened lattice steps {lattice.step_mm[axis]!r} mm along {name}, the record's "
+                            f"{step[axis]!r} mm")
+        if lattice.counts[axis] != counts[i]:
+            problems.append(f"the reopened lattice has {lattice.counts[axis]} nodes along {name}, the record's "
+                            f"{counts[i]}")
+    if lattice.lattice_points != points:
+        problems.append(f"the reopened lattice has {lattice.lattice_points} points, the record's {points}")
+    return problems
+
+
+def prepare_from_record(cfg: RunConfig, dirs: JobDirs, hfss: Any, staged: StagedRecord, receipt: Mapping[str, Any],
+                        versions: Mapping[str, Any], *, expected_lattice: Mapping | None = None) -> SolvedContext:
+    """Reopen the staged solve in stage ``setup`` and rebuild the extraction context, setting up and solving nothing
+    (OR-058): no mesh, facet, boundary, excitation, setup or sphere call. Names, wall facets and mesh settings come from
+    the record, ``solve_s`` from its ``job.solve_time_s``, and the project provenance from its ``project`` block (the
+    solve's staging), with ``job_project`` the new copy. ``versions`` are the session's, already found equal to the
+    record's.
+
+    The reopen checks come before anything is set on the design, each a ``RecordRefused`` in stage ``setup`` (the
+    session has already refused a project that is not the job's copy): the results folder beside the copy is the one
+    staged and verified (its device and inode); the record's run design exists, in mm; AEDT's solved variations of the
+    record's solution are the record's (``variation_problems``); the gap is vacuum; the exit face's lattice is the
+    recorded one at the runner's tolerance, and in plan mode (``expected_lattice``) the plan's prediction; under schema
+    2, the exit face's normal and the lattice's shape. Then the field type and the two named expressions are set as a
+    fresh run sets them, which touches no solution (HF-052)."""
+    from bbsim.extract import ExtractionContext, describe_exit_face, exit_grid
+    from bbsim.geometry import select_faces
+    from bbsim.hfss_setup import (
+        EXIT_CS,
+        add_exit_flux_expression,
+        add_outgoing_power_expression,
+        aedt_messages,
+        far_field_sphere,
+        set_total_fields,
+        solved_variations,
+    )
+    from bbsim.inventory import object_record
+
+    stop.mark_stage("setup")
+    freq = cfg.solver.frequency_ghz
+    exc = cfg.excitation
+    solver, project = receipt["solver"], staged.staged
+    run_design, solution = receipt["project"]["run_design"], solver["solution"]
+    try:
+        st = os.lstat(staged.results)
+    except OSError as error:
+        raise RecordRefused("setup", f"the staged results folder {staged.results} cannot be read: {error}") from error
+    if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != staged.results_id:
+        raise RecordRefused("setup", f"the results folder {staged.results} beside the opened copy is not the "
+                                     ".aedtresults folder staged and verified against the seal")
+    if run_design not in hfss.design_list:
+        raise RecordRefused("setup", f"the record's run design {run_design!r} is not in {project.job_project}; "
+                                     f"designs: {list(hfss.design_list)}")
+    if hfss.design_name != run_design:
+        hfss.set_active_design(run_design)
+    if hfss.modeler.model_units != "mm":
+        raise RecordRefused("setup", f"the model units are {hfss.modeler.model_units!r}; the record's are mm")
+    variations = solved_variations(hfss, solution)
+    log.info("solved variations of %s: %s", solution, variations)
+    problems = variation_problems(variations, solver["solved_variations"])
+    if problems:
+        raise RecordRefused("setup", f"the solved variations of {solution!r} in the reopened copy are not the "
+                                     f"record's: {_listing(problems)}; a re-extraction never solves")
+    entrance, exit_face = select_faces(hfss, cfg.geometry)
+    solid = object_record(hfss, cfg.geometry.object)
+    if not is_vacuum(solid["material"]):
+        raise RecordRefused("setup", f"gap solid {solid['name']!r}: {vacuum_refusal(solid['material'])}")
+    log.info("entrance face %s, exit face %s, material %s", entrance, exit_face, solid["material"])
+    sphere = receipt["far_field"]["sphere"]             # the derived name (check_record_before_copy)
+    grid = far_field_sphere(cfg.far_field, freq)[1]
+    ctx = ExtractionContext(
+        frequency_ghz=freq, solution=solution, sphere_name=sphere,
+        phi_values=incident_angle_values(exc.phi_lower_deg, exc.phi_upper_deg, exc.phi_step_deg),
+        theta_values=incident_angle_values(exc.theta_lower_deg, exc.theta_upper_deg, exc.theta_step_deg),
+        grid=grid, exit_field=cfg.exit_field, exit_face=exit_face, exit_cs_name=EXIT_CS,
+        exit_cs_x=cfg.geometry.exit_cs_x, exit_cs_y=cfg.geometry.exit_cs_y, scratch_dir=dirs.scratch,
+        timeout_s=cfg.output.export_timeout_s, incoming_power_w=incoming_power_w(exc.ei_v_per_m, entrance.area_mm2),
+    )
+    face_geometry = describe_exit_face(hfss, ctx)
+    lattice = exit_grid(face_geometry, cfg.exit_field) if cfg.exit_field.manual else None
+    problems = _recorded_lattice_problems(receipt["exit_field"], lattice)
+    if problems:
+        raise RecordRefused("setup", "the reopened exit face's lattice is not the record's: " + "; ".join(problems))
+    try:
+        if expected_lattice is not None:
+            _require_expected_lattice(face_geometry, lattice, expected_lattice)
+        if cfg.output.schema == 2:
+            _require_v2_exit_normal(cfg, exit_face)
+            _require_v2_lattice(face_geometry.cross_section, lattice)
+    except (RuntimeError, ValueError) as error:
+        raise RecordRefused("setup", str(error)) from error
+    if lattice is not None:
+        log.info("exit lattice: %d points per incident angle, the record's (%s)", lattice.lattice_points,
+                 face_geometry.bounds_method)
+    set_total_fields(hfss)
+    add_outgoing_power_expression(hfss)     # clears every named expression, so the flux comes after it
+    add_exit_flux_expression(hfss)
+    mesh = solver["initial_mesh_settings"]
+    return SolvedContext(
+        ctx=ctx, face_geometry=face_geometry, lattice=lattice, entrance=entrance, exit_face=exit_face, solid=solid,
+        setup=solver["setup"], parametric=solver["parametric_sweep"], sphere=sphere, grid=grid,
+        plane_wave=receipt["excitation"]["plane_wave"], wall_facets=solver["wall_facets"],
+        mesh_inherited=mesh["inherited_from_base_design"], mesh_requested=mesh["requested"], variations=variations,
+        messages=aedt_messages(hfss), solve_s=receipt["job"]["solve_time_s"], source=project.source,
+        source_sha=project.source_sha, job_project=project.job_project, job_sha=project.job_sha,
+        recorded_id=project.recorded_id, record=project.record, run_design=run_design, versions=dict(versions),
+    )
+
+
+def reuse_block(evidence: solve_record.SourceEvidence, staged: StagedRecord) -> dict[str, Any]:
+    """The manifest's ``solver.solve_record`` (OR-058): the in-job receipt copy and the sha256 of the receipt read;
+    the source's record and job; the solve's time, save, commit, checkout state, versions, host, Slurm job, AEDT
+    process and launch lease as the record gives them; the in-job seal copy and the sha256 of the seal read; and the
+    copied inventory's and ``.aedt``'s sha256, which the read-back found true of the copy."""
+    receipt = evidence.receipt
+    return solve_record.plain_data({
+        "copy": str(staged.receipt_copy), "sha256": evidence.receipt_sha256,
+        "source_record": str(Path(evidence.job_root) / solve_record.RECEIPT_NAME),
+        "source_job": str(evidence.job_root),
+        "solve_time_s": receipt["job"]["solve_time_s"], "saved_utc": receipt["solve"]["saved_utc"],
+        "git_commit": receipt["git_commit"], "environment_state": receipt["environment_state"],
+        "versions": receipt["versions"], "host": receipt["host"], "slurm": receipt["slurm"], "aedt": receipt["aedt"],
+        "lease": receipt["lease"], "checkpoint_copy": str(staged.seal_copy), "checkpoint_sha256": evidence.seal_sha256,
+        "copied_inventory_sha256": staged.inventory_sha256, "copied_aedt_sha256": staged.aedt_sha256,
+    })
+
+
+def run_from_record(evidence: solve_record.SourceEvidence, cfg: RunConfig, dirs: JobDirs, job_id: str,
+                    reference: dict | None = None, *, aedt_temp: tempdir.TempSettings | None = None,
+                    launch_timeout_s: float = DEFAULT_LAUNCH_TIMEOUT_S, environment: EnvironmentState | None = None,
+                    expected_lattice: Mapping | None = None, plan_record: Mapping | None = None) -> Path:
+    """Re-extract a solve from its record without solving: the path both routes take (OR-058, HF-059, HF-041,
+    OR-027). ``evidence`` is the source's receipt and seal as the route read them once
+    (``solve_record.read_source_evidence``); ``cfg`` and ``reference`` are the run's; ``dirs`` the new job's, empty.
+    ``aedt_temp``, ``launch_timeout_s``, ``environment``, ``expected_lattice`` and ``plan_record`` are as for
+    ``run_job``.
+
+    1. ``check_record_before_copy``, before anything is written.
+    2. ``stage_from_record``, in stage ``copy``: the evidence copies, then the private, verified copy.
+    3. One AEDT session on the copy with its own launch lease (stage ``launch``) and no cores asked (HF-060). Its
+       ``aedt_versions`` must equal the record's ``versions`` in full before any export; then, under schema 2,
+       ``_check_versions_for_reference``.
+    4. ``prepare_from_record``, in stage ``setup``.
+    5. ``extract_and_write`` in stage ``extraction``, with no re-export record and ``reuse`` the record's block
+       (``reuse_block``): the sidecar comes from the unchanged builders, so its keys are a fresh run's; the
+       convergence tables are exported fresh and qualified against the record's target (OR-027). Its save writes only
+       the new copy.
+
+    The new job never writes a ``solved.json``, seal or checkpoint of its own, so records never chain. Raises
+    ``RecordRefused`` with its stage. Returns the manifest's path."""
+    from bbsim.session import aedt_versions
+
+    t_start = time.perf_counter()
+    receipt = evidence.receipt
+    check_record_before_copy(evidence, cfg, reference)
+    environment = environment_state(REPO_ROOT) if environment is None else environment
+    temp = tempdir.TempSettings() if aedt_temp is None else aedt_temp
+    log.info("re-extraction of %s from its solve record (sha256 %s; solved in %s s, saved %s; the record names its job "
+             "%s); nothing is solved", evidence.job_root, evidence.receipt_sha256, receipt["job"]["solve_time_s"],
+             receipt["solve"]["saved_utc"], receipt["job"]["root"])
+    staged = stage_from_record(evidence, dirs)
+    reuse = reuse_block(evidence, staged)
+    with open_session(staged.job_project, receipt["project"]["run_design"], cfg.project.aedt_version, dirs,
+                      temp, launch_timeout_s, cores=None) as session:     # no solve here (HF-060)
+        versions = aedt_versions(session.hfss)
+        log.info("versions: %s", versions)
+        if versions != receipt["versions"]:
+            raise RecordRefused("launch", f"the session's versions {versions} are not the record's "
+                                          f"{receipt['versions']}: the sidecar's versions must be true of the solve "
+                                          "and of the extraction")
+        if cfg.output.schema == 2:
+            try:
+                _check_versions_for_reference(reference, versions)
+            except ValueError as exc:
+                raise RecordRefused("launch", str(exc)) from exc
+        solved = prepare_from_record(cfg, dirs, session.hfss, staged, receipt, versions,
+                                     expected_lattice=expected_lattice)
+        return extract_and_write(cfg, dirs, job_id, session.hfss, solved, t_start, reference, None,
+                                 environment=environment, session=session, plan_record=plan_record, reuse=reuse)
 
 
 def check_guard_before_job() -> dict:
