@@ -21,15 +21,22 @@ may be made unreadable during a re-extraction. Only ``make_checkpoint``, at solv
 A passed run's copy is removed by ``delete_checkpoint``: the seal first, then the copy, beneath the job directory
 without following a link, never raising. The receipt and the original project and results stay (OR-055).
 
-This module imports neither AEDT nor PyAEDT, and the licence guard only inside ``source_lease_problems``, so the
-assembler's standard-library ``--verify`` path does not load it.
+A re-extraction's record and source are checked against the plan task before anything is reserved, copied or
+started: ``record_problems`` (the record fits the task) and ``source_problems`` (the job is the task's sealed source,
+in its folder under the plan's jobs root, its lease released). Neither reads the source's ``project/``.
+
+This module imports neither AEDT nor PyAEDT, and the licence guard, the planner and the config only inside
+``source_lease_problems``, ``record_problems`` and ``source_problems``, so the assembler's standard-library
+``--verify`` path does not load them.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
+import math
 import os
+import re
 import secrets
 import stat
 import time
@@ -50,6 +57,7 @@ SEAL_NAME = "solve_checkpoint.json"
 CHECKPOINT_DIR = "checkpoint"
 RECEIPT_COPY_NAME = "source_solve_record.json"    # a re-extraction's in-job copy of its source's receipt
 SEAL_COPY_NAME = "source_solve_checkpoint.json"   # and of its seal
+START_NAME = "start.json"                         # a plan run's start record, beside its receipt
 STOPPED_NAME = "stopped.json"
 CHECKPOINT_STAGE = "checkpoint"                   # a stop recorded in this stage leaves no trusted recovery
 DELETE_STAGE = "delete on pass"                   # the array task's delete, inside its way out (never "checkpoint")
@@ -1193,6 +1201,378 @@ def source_lease_problems(receipt: Mapping[str, Any], guard_root: str | os.PathL
         agree("job id", _field(receipt, "job", "id"), _field(start, "job_id"))
         agree("job root", _field(receipt, "job", "root"), _field(start, "job_root"))
         agree("plan", _field(receipt, "plan"), _field(start, "plan"))
+    return problems
+
+
+# --- a re-extraction's record and source, against the plan task (OR-058, HF-059, HF-058(2)) ------------------------
+
+def _same_path(recorded: Any, expected: Any) -> bool:
+    """Whether ``recorded`` names the path ``expected``: equal as spelled, or else once each is resolved, for this
+    comparison only (``/home`` is ``/resnick/home`` on the cluster); what is recorded stays as spelled."""
+    if not isinstance(recorded, str) or not recorded or not isinstance(expected, (str, os.PathLike)):
+        return False
+    expected = os.fspath(expected)
+    if recorded == expected:
+        return True
+    try:
+        return os.path.realpath(recorded) == os.path.realpath(expected)
+    except (OSError, ValueError):
+        return False
+
+
+def _same_json(a: Any, b: Any) -> bool:
+    try:
+        return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+    except (TypeError, ValueError):
+        return False
+
+
+def _config_differences(ours: Any, recorded: Any, prefix: str = "") -> list[str]:
+    """The dotted fields where the task's config ``ours`` (as ``config_to_dict`` gives it) and the record's
+    ``recorded`` differ, compared as JSON, each with both values: the runner's own listing, kept here so the checks
+    before a re-extraction import no runner (OR-058)."""
+    if isinstance(ours, Mapping) and isinstance(recorded, Mapping):
+        found: list[str] = []
+        for key in sorted(set(ours) | set(recorded), key=str):
+            name = f"{prefix}.{key}" if prefix else str(key)
+            if key not in recorded:
+                found.append(f"{name}: not recorded, this run's {ours[key]!r}")
+            elif key not in ours:
+                found.append(f"{name}: recorded {recorded[key]!r}, not in this run's")
+            else:
+                found += _config_differences(ours[key], recorded[key], name)
+        return found
+    if _same_json(ours, recorded):
+        return []
+    return [f"{prefix or 'config'}: recorded {recorded!r}, this run's {ours!r}"]
+
+
+def _derived_problems(cfg: Any, record: Mapping[str, Any]) -> list[str]:
+    """Where the record's run design, setup, far-field sphere and grids and incidence grids are not those ``cfg``
+    derives: the runner's check of a source's records, as a list, kept here so the checks before a re-extraction import
+    no runner (OR-058)."""
+    import numpy as np
+
+    from bbsim.hfss_setup import far_field_sphere
+    from bbsim.naming import frequency_design_name, setup_name
+    from bbsim.sampling import incident_angle_values
+
+    freq = cfg.solver.frequency_ghz
+    exc = cfg.excitation
+    sphere, grid = far_field_sphere(cfg.far_field, freq)
+    derived = {
+        ("project", "run_design"): frequency_design_name(cfg.project.design, freq),
+        ("solver", "setup"): setup_name(freq),
+        ("far_field", "sphere"): sphere,
+        ("far_field", "theta_step_deg"): grid.theta_step_deg,
+        ("far_field", "phi_step_deg"): grid.phi_step_deg,
+        ("far_field", "points_per_angle"): grid.points_per_angle,
+        ("excitation", "incident_phi_deg"): incident_angle_values(exc.phi_lower_deg, exc.phi_upper_deg,
+                                                                  exc.phi_step_deg).tolist(),
+        ("excitation", "incident_theta_deg"): incident_angle_values(exc.theta_lower_deg, exc.theta_upper_deg,
+                                                                    exc.theta_step_deg).tolist(),
+    }
+
+    def same(recorded: Any, value: Any) -> bool:
+        if isinstance(value, str) or isinstance(recorded, str):
+            return recorded == value
+        try:
+            return bool(np.shape(recorded) == np.shape(value) and np.allclose(recorded, value, rtol=1e-12, atol=1e-9))
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    problems = []
+    for (section, key), value in derived.items():
+        recorded = _field(record, section, key)
+        if recorded is _MISSING:
+            problems.append(f"the solve record has no {section}.{key}")
+        elif not same(recorded, value):
+            problems.append(f"{section}.{key}: recorded {recorded!r}, derived {value!r}")
+    return problems
+
+
+def _lattice_problems(record: Mapping[str, Any], plan: Mapping[str, Any], index: int) -> list[str]:
+    """The record's exit lattice against the plan task's (``array_plan.lattice_problems``, the comparison the runner
+    and the array_run check make): its declared grid along y_e and z_e (metres), its steps along all three axes, and
+    its lattice point count."""
+    from bbsim import array_plan
+
+    tasks = plan.get("tasks")
+    task = tasks[index] if isinstance(tasks, list) and 0 <= index < len(tasks) else None
+    lattice = task.get("lattice") if isinstance(task, Mapping) else None
+    try:
+        plan_lo, plan_hi, plan_step = ([float(v) for v in lattice[name]] for name in ("lo_mm", "hi_mm", "step_mm"))
+        plan_counts = list(lattice["counts"])
+        if not (len(plan_lo) == len(plan_hi) == len(plan_step) == len(plan_counts) == 3
+                and all(type(c) is int for c in plan_counts)):
+            raise ValueError("not three bounds, steps and counts")
+    except (KeyError, TypeError, ValueError) as exc:
+        return [f"the plan task {index}'s lattice {lattice!r} is not a lattice record ({exc})"]
+    exit_field = record.get("exit_field")
+    if not isinstance(exit_field, Mapping):
+        return [f"the solve record's exit_field is {exit_field!r}, not the plan task's lattice"]
+    grid, step = exit_field.get("grid"), exit_field.get("step_mm")
+    try:
+        lo, hi, counts = [plan_lo[0]], [plan_hi[0]], [plan_counts[0]]
+        for name in ("y_e", "z_e"):
+            axis = grid[name]
+            lo.append(float(axis["min"]) * 1e3)
+            hi.append(float(axis["max"]) * 1e3)
+            if type(axis["count"]) is not int:
+                raise ValueError(f"its {name} count {axis['count']!r} is not an integer")
+            counts.append(axis["count"])
+        steps = [float(v) for v in step]
+        if len(steps) != 3 or not all(math.isfinite(v) for v in lo + hi + steps):
+            raise ValueError("its bounds and steps are not three finite numbers each")
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        return [f"the solve record's exit_field grid {grid!r} and step_mm {step!r} are not a lattice ({exc})"]
+    problems = array_plan.lattice_problems("the solve record's exit lattice", lo, hi, steps, counts, plan_lo, plan_hi,
+                                           plan_step, plan_counts, axes=(0, 1, 2))
+    points = math.prod(plan_counts)
+    if type(exit_field.get("lattice_points")) is not int or exit_field.get("lattice_points") != points:
+        problems.append(f"the solve record's exit_field.lattice_points {exit_field.get('lattice_points')!r} is not "
+                        f"the plan task's {points}")
+    return problems
+
+
+def record_problems(data: bytes, sha256: str, *, plan: Mapping[str, Any], plan_path: str | os.PathLike,
+                    plan_sha256: str, index: int, cfg: Any, reference: Mapping[str, Any] | None) -> list[str]:
+    """Why the solve record ``data`` (its bytes as read) is not the plan task's; empty when it is (OR-058). Never
+    raises and reads nothing; the routes refuse on any problem.
+
+    ``plan`` is the plan read from ``plan_path`` with ``plan_sha256``, ``index`` the task, ``cfg`` the task's config
+    (``array_plan.task_config``) and ``reference`` the plan's frozen HF-041 reference object as read (None for a probe
+    plan). The checks: the bytes have ``sha256`` and are a JSON object of schema ``SCHEMA``; ``plan`` is this plan's
+    path (as spelled, or the same file), sha256 and index; ``config`` equals ``config_to_dict(cfg)`` as JSON, the
+    differing fields named; ``project``: ``source_path`` the plan's project copy, ``source_sha256`` and
+    ``job_copy_sha256_before_run`` the plan's project digest, ``dataset_id_record`` the plan's frozen record giving the
+    plan's dataset; ``git_commit`` and ``environment_state`` the plan's commit, clean, with the plan's PyAEDT, as is
+    ``versions.pyaedt``; ``column_order_reference`` null for a probe plan, else naming the sha256 of the reference's
+    canonical JSON (keys sorted, compact; HF-041); the exit lattice the task's (``array_plan.lattice_problems``); the
+    run design, setup, far-field sphere and incidence grids those ``cfg`` derives; the gap vacuum; and
+    ``solver.solved_variations`` exactly Ephi 0 and 1, one variation each (HF-058)."""
+    try:
+        return _record_problems(data, sha256, plan, plan_path, plan_sha256, index, cfg, reference)
+    except Exception as exc:                 # a malformed record or plan is a problem, never a crash of the route
+        return [f"the solve record cannot be checked against the plan task: {type(exc).__name__}: {exc}"]
+
+
+def _record_problems(data: bytes, sha256: str, plan: Mapping[str, Any], plan_path: str | os.PathLike,
+                     plan_sha256: str, index: int, cfg: Any, reference: Mapping[str, Any] | None) -> list[str]:
+    from bbsim.config import config_to_dict
+    from bbsim.geometry_spec import is_vacuum, vacuum_refusal
+
+    actual = hashlib.sha256(bytes(data)).hexdigest()
+    if actual != sha256:
+        return [f"the solve record's bytes have sha256 {actual}, not the {sha256!r} given"]
+    try:
+        record = json.loads(bytes(data).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return [f"the solve record is not UTF-8 JSON ({exc})"]
+    if not isinstance(record, dict):
+        return [f"the solve record is not a JSON object but {type(record).__name__}"]
+    if record.get("schema") != SCHEMA:
+        return [f"the solve record's schema is {record.get('schema')!r}, not {SCHEMA}"]
+    problems: list[str] = []
+
+    task = record.get("plan")
+    if not isinstance(task, Mapping):
+        problems.append(f"the solve record's plan is {task!r}, not this plan's task {index} (a config run's record "
+                        "is not a plan task's)")
+    else:
+        if not _same_path(task.get("path"), plan_path):
+            problems.append(f"the solve record's plan.path {task.get('path')!r} is not this plan {plan_path}")
+        if task.get("sha256") != plan_sha256:
+            problems.append(f"the solve record's plan.sha256 {task.get('sha256')!r} is not this plan's {plan_sha256}")
+        if not _same_json(task.get("index"), index):
+            problems.append(f"the solve record's plan.index {task.get('index')!r} is not task {index}")
+
+    ours = config_to_dict(cfg)
+    recorded = record.get("config", _MISSING)
+    if recorded is _MISSING:
+        problems.append("the solve record has no config")
+    elif not _same_json(ours, recorded):
+        problems.append("the solve record's config is not the plan task's: "
+                        + _summary(_config_differences(ours, recorded)))
+
+    planned = plan.get("project") if isinstance(plan.get("project"), Mapping) else {}
+    planned_record = planned.get("record") if isinstance(planned.get("record"), Mapping) else {}
+    project = record.get("project")
+    if not isinstance(project, Mapping):
+        problems.append(f"the solve record's project is {project!r}, not an object")
+    else:
+        if not _same_path(project.get("source_path"), planned.get("copy")):
+            problems.append(f"the solve record's project.source_path {project.get('source_path')!r} is not the plan's "
+                            f"project copy {planned.get('copy')!r}")
+        for name in ("source_sha256", "job_copy_sha256_before_run"):
+            if not _is_sha256(project.get(name)) or project.get(name) != planned.get("sha256"):
+                problems.append(f"the solve record's project.{name} {project.get(name)!r} is not the plan's project "
+                                f"sha256 {planned.get('sha256')!r}")
+        frozen = project.get("dataset_id_record")
+        if not isinstance(frozen, Mapping):
+            problems.append(f"the solve record's project.dataset_id_record is {frozen!r}, not the plan's frozen "
+                            "record")
+        else:
+            if not _same_path(frozen.get("path"), planned_record.get("copy")):
+                problems.append(f"the solve record's project.dataset_id_record.path {frozen.get('path')!r} is not the "
+                                f"plan's frozen record {planned_record.get('copy')!r}")
+            if frozen.get("dataset_id") is None or frozen.get("dataset_id") != plan.get("dataset_id"):
+                problems.append(f"the solve record's project.dataset_id_record.dataset_id "
+                                f"{frozen.get('dataset_id')!r} is not the plan's dataset {plan.get('dataset_id')!r}")
+
+    code = plan.get("code") if isinstance(plan.get("code"), Mapping) else {}
+    commit, pyaedt = code.get("commit"), code.get("pyaedt_version")
+    if not isinstance(record.get("git_commit"), str) or record.get("git_commit") != commit:
+        problems.append(f"the solve record's git_commit {record.get('git_commit')!r} is not the plan's commit "
+                        f"{commit!r}")
+    state = record.get("environment_state")
+    if not isinstance(state, Mapping):
+        problems.append(f"the solve record's environment_state is {state!r}, not an object")
+    else:
+        if state.get("commit") != commit:
+            problems.append(f"the solve record's environment_state.commit {state.get('commit')!r} is not the plan's "
+                            f"commit {commit!r}")
+        if state.get("dirty") is not False:
+            problems.append(f"the solve record's environment_state.dirty is {state.get('dirty')!r}: the solve did not "
+                            "run from a clean checkout")
+        if state.get("pyaedt_version") != pyaedt:
+            problems.append(f"the solve record's environment_state.pyaedt_version {state.get('pyaedt_version')!r} is "
+                            f"not the plan's {pyaedt!r}")
+    installed = _field(record, "versions", "pyaedt")
+    if installed is _MISSING:
+        problems.append("the solve record has no versions.pyaedt")
+    elif installed != pyaedt:
+        problems.append(f"the solve record's versions.pyaedt {installed!r} is not the plan's {pyaedt!r}")
+
+    block = record.get("column_order_reference", _MISSING)
+    if reference is None:
+        if block is not None:
+            problems.append(f"the solve record's column_order_reference is {block!r}, but the plan records none (a "
+                            "probe task writes no schema 2)")
+    else:
+        canonical = json.dumps(reference, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        expected = hashlib.sha256(canonical).hexdigest()
+        if not isinstance(block, Mapping) or block.get("object_sha256") != expected:
+            problems.append(f"the solve record's column_order_reference {None if block is _MISSING else block!r} does "
+                            f"not name the plan's frozen HF-041 reference (object sha256 {expected})")
+
+    problems += _lattice_problems(record, plan, index)
+    problems += _derived_problems(cfg, record)
+
+    material = _field(record, "geometry", "material")
+    if material is _MISSING or not is_vacuum(material):
+        problems.append(f"the solve record's gap {vacuum_refusal(None if material is _MISSING else material)}")
+
+    solved = _field(record, "solver", "solved_variations")
+    found = ([re.findall(r"Ephi='([^']*)'", v) for v in solved]
+             if isinstance(solved, list) and all(isinstance(v, str) for v in solved) else None)
+    if found is None or any(len(f) != 1 for f in found) or sorted(f[0] for f in found) != ["0", "1"]:
+        problems.append(f"the solve record's solver.solved_variations "
+                        f"{None if solved is _MISSING else solved!r} does not hold exactly Ephi 0 and 1, one "
+                        "variation each (HF-058)")
+    return problems
+
+
+def source_problems(source_job: str | os.PathLike, *, plan: Mapping[str, Any], plan_path: str | os.PathLike,
+                    plan_sha256: str, index: int, guard_root: str | os.PathLike, receipt_sha256: str | None = None,
+                    checkpoint_sha256: str | None = None, evidence: SourceEvidence | None = None) -> list[str]:
+    """Why ``source_job`` is not a trusted re-extraction source of the plan task ``index``; empty when it is (OR-058,
+    HF-058(2)). Run before a re-extraction starts; never raises, writes nothing, and never reads, stats or lists the
+    source's ``project/``.
+
+    - The job lies directly in its task's folder ``<jobs_root>/<dataset_id>_<label>/`` of the plan (as spelled, or the
+      same directory): a job renamed inside that folder passes; one moved out of it, or with its whole run, is
+      refused.
+    - Its receipt and seal read once (``read_source_evidence``, or ``evidence`` already read by the caller): bound to
+      each other, no stop recorded in stage ``checkpoint`` and none that interrupted it. ``receipt_sha256`` and
+      ``checkpoint_sha256``, when given, are the digests pinned at submission; the seal's are compared again here.
+    - Its checkpoint matches the seal by names, kinds and sizes (``verify_tree`` without hashes: the full hashes are
+      compared when staging), and the seal's project is the receipt's ``project.job_copy`` by name.
+    - Its ``start.json``, a regular file read beneath the job directory without following a link, names this plan
+      (path, sha256) and task, with ``reextract`` absent or null (a re-extraction is never a source) and its
+      ``job_root`` in the same task folder.
+    - Its launch lease is released and matches the solve and the start record (``source_lease_problems``): a held
+      lease or an unreadable guard blocks recovery."""
+    try:
+        return _source_problems(source_job, plan, plan_path, plan_sha256, index, guard_root, receipt_sha256,
+                                checkpoint_sha256, evidence)
+    except Exception as exc:                 # malformed evidence is a problem, never a crash of the route
+        return [f"the source job {source_job} cannot be checked: {type(exc).__name__}: {exc}"]
+
+
+def _source_problems(source_job: str | os.PathLike, plan: Mapping[str, Any], plan_path: str | os.PathLike,
+                     plan_sha256: str, index: int, guard_root: str | os.PathLike, receipt_sha256: str | None,
+                     checkpoint_sha256: str | None, evidence: SourceEvidence | None) -> list[str]:
+    from bbsim.paths import job_root
+
+    job = Path(source_job)
+    tasks = plan.get("tasks")
+    task = tasks[index] if isinstance(tasks, list) and 0 <= index < len(tasks) else None
+    if not isinstance(task, Mapping) or not isinstance(plan.get("jobs_root"), str):
+        return [f"the plan has no task {index} or no jobs root to place its source in"]
+    stem = job_root(Path(plan["jobs_root"]), plan["dataset_id"], task["frequency_ghz"], "x").parent
+    problems: list[str] = []
+    if not _same_path(os.path.dirname(os.path.abspath(job)), stem):
+        problems.append(f"the source job {job} is not in its task's folder {stem} under the plan's jobs root: a source "
+                        "moved out of its stem, or with its whole run, is refused")
+    if evidence is None:
+        try:
+            evidence = read_source_evidence(job)
+        except RecoveryRefused as exc:
+            return problems + [str(exc)]
+    receipt, seal = evidence.receipt, evidence.seal
+    if receipt_sha256 is not None and evidence.receipt_sha256 != receipt_sha256:
+        problems.append(f"the source's {RECEIPT_NAME} has sha256 {evidence.receipt_sha256}, not the {receipt_sha256} "
+                        "pinned at submission")
+    if checkpoint_sha256 is not None and evidence.seal_sha256 != checkpoint_sha256:
+        problems.append(f"the source's seal {SEAL_NAME} has sha256 {evidence.seal_sha256}, not the "
+                        f"{checkpoint_sha256} pinned at submission")
+    try:
+        verify_tree(job / CHECKPOINT_DIR, seal, hashes=False)
+    except RecoveryRefused as exc:
+        problems.append(f"the source's checkpoint does not match its seal: {exc}")
+    job_copy = _field(receipt, "project", "job_copy")
+    if not isinstance(job_copy, str) or Path(job_copy).name != seal["project"]["aedt"]:
+        problems.append(f"the seal's project {seal['project']['aedt']!r} is not the solve record's project.job_copy "
+                        f"{None if job_copy is _MISSING else job_copy!r} by name")
+
+    start = None
+    try:
+        jfd = os.open(job, _DIR_FLAGS)
+    except OSError as exc:
+        problems.append(f"the source job {job} cannot be opened to read its {START_NAME}: {exc}")
+    else:
+        try:
+            data = _read_regular_at(jfd, START_NAME, job)
+        except (OSError, ValueError) as exc:
+            problems.append(f"the source's {START_NAME} cannot be read: {exc}")
+        else:
+            if data is None:
+                problems.append(f"the source job {job} has no {START_NAME}: it is not a plan task's job")
+            else:
+                try:
+                    start = json.loads(data.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
+                    problems.append(f"the source's {START_NAME} is not JSON ({exc})")
+                if start is not None and not isinstance(start, dict):
+                    problems.append(f"the source's {START_NAME} is not a JSON object")
+                    start = None
+        finally:
+            os.close(jfd)
+    if start is not None:
+        started = start.get("plan")
+        if not isinstance(started, Mapping) or not _same_path(started.get("path"), plan_path) \
+                or started.get("sha256") != plan_sha256 or not _same_json(started.get("index"), index):
+            problems.append(f"the source's {START_NAME} names the plan {started!r}, not this plan's task {index} "
+                            f"({plan_path}, {plan_sha256})")
+        if start.get("reextract") is not None:
+            problems.append(f"the source's {START_NAME} records the re-extraction {start.get('reextract')!r}: a "
+                            "re-extraction is never a source; re-extract from the job that solved")
+        root = start.get("job_root")
+        if not isinstance(root, str) or not _same_path(os.path.dirname(root), stem):
+            problems.append(f"the source's {START_NAME} names the job root {root!r}, not one in its task's folder "
+                            f"{stem}")
+    problems += source_lease_problems(receipt, guard_root, start=start)
     return problems
 
 
