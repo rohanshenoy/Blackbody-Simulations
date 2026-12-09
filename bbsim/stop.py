@@ -70,7 +70,7 @@ ARRIVAL_DIR = "/tmp"           # a fixed local directory, never tempfile.gettemp
 SELF_CHECK_WAIT_S = 0.2        # install's self-check: its byte's mtime read this long after the write ...
 STAMP_TOLERANCE_S = 0.020      # ... must lie within this of the write; also the clock step's fixed part
 STEP_RATE = 500e-6             # the clock step's part per second since the clear point (macOS slews realtime alone)
-SETTLE_S = 0.001               # a pass's second fstat at least this long after its first
+SETTLE_S = 0.001               # a pass's second fstat at least this long after its first, slept whole or not at all
 PASS_READS = 3                 # a pass's reads before an unsettled size or mtime dates every unread byte early
 SPIN_READS = 5                 # re-reads for a handler run before its own byte landed ...
 SPIN_WINDOW_S = 0.010          # ... within this
@@ -351,8 +351,14 @@ class _Waits:
         self.start = _mono()
         self.asked = 0.0
 
-    def sleep(self, seconds: float) -> bool:
-        seconds = min(seconds, WAIT_BUDGET_S - max(self.asked, _mono() - self.start))
+    def sleep(self, seconds: float, whole: bool = False) -> bool:
+        """Sleep ``seconds``, cut to what is left of the budget; with ``whole``, all of them or, when less is left,
+        none. True if it slept."""
+        left = WAIT_BUDGET_S - max(self.asked, _mono() - self.start)
+        if not whole:
+            seconds = min(seconds, left)
+        elif seconds > left + 1e-9:
+            return False
         if seconds <= 1e-9:
             return False
         self.asked += seconds
@@ -391,8 +397,9 @@ def _take_told(signum: int) -> _Arrival | None:
 def _pass(w: _Wake, waits: _Waits, taken: float, taken_utc: str) -> bool:
     """Read every unread byte and date it into its signal's queue: a byte told by the guard takes the told date, the
     newest otherwise its mtime, every earlier one the clear point; all of them the clear point after a clock step, a
-    lost slot, or a size and mtime that did not settle in ``PASS_READS`` reads. Bytes of other signals are dated and
-    dropped. Returns False when the file could not be read (an error)."""
+    lost slot, or a size and mtime that did not settle in ``PASS_READS`` reads. A read settles only when the whole
+    ``SETTLE_S`` was slept between its two fstats; with less of the budget left it sleeps none and is unsettled. Bytes
+    of other signals are dated and dropped. Returns False when the file could not be read (an error)."""
     try:
         ours = _slot_holds_ours(w)
         for _ in range(PASS_READS):
@@ -400,7 +407,7 @@ def _pass(w: _Wake, waits: _Waits, taken: float, taken_utc: str) -> bool:
             first = _fstat(w.fd)
             n = first.st_size - start
             data = _pread(w.fd, n, start) if n > 0 else b""
-            waited = waits.sleep(SETTLE_S)
+            waited = waits.sleep(SETTLE_S, whole=True)
             mono, real = _mono(), _real_ns()
             second = _fstat(w.fd)
             settled = (waited and second.st_size == first.st_size and second.st_mtime_ns == first.st_mtime_ns)

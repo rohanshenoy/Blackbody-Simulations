@@ -1618,10 +1618,10 @@ def _tell_pending(state: _Handoffs, signals: Iterable[int], told: set[int]) -> N
     pending = signal.sigpending()
     for signum in signals:
         if signum in pending and signum not in told:
-            told.add(signum)
             arrival = getattr(signal.getsignal(signum), "arrival", None)
             if callable(arrival):
                 arrival(signum, state.start[0], state.start[1], "hold start", None)
+            told.add(signum)                # only once told: a handler raising inside the tell leaves it to the retry
 
 
 def _close(state: _Handoffs) -> tuple[Any, dict[int, Any]]:
@@ -1670,8 +1670,8 @@ def _reopen(mask: Any, handlers: Mapping[int, Any], state: _Handoffs) -> BaseExc
                 del todo[0]
             for held in list(state.recorded):
                 if not any(held is done for done in told):
-                    told.append(held)
                     _tell_arrival(held)
+                    told.append(held)               # only once told: an interrupted tell is told again on the retry
             while state.recorded:
                 signum = state.recorded[0]
                 _tell_pending(state, (int(signum),), pending_told)
@@ -1687,7 +1687,17 @@ def _reopen(mask: Any, handlers: Mapping[int, Any], state: _Handoffs) -> BaseExc
         log.error("signal handoff: the TERM and USR1 handlers or recorded signals could not be put back after %d "
                   "tries; %d recorded signal(s) not delivered", tries, len(state.recorded))
     try:
-        _tell_pending(state, [s for s in _STOP_SIGNALS if s not in mask], pending_told)
+        for _ in range(_REOPEN_TRIES):
+            try:
+                _tell_pending(state, [s for s in _STOP_SIGNALS if s not in mask], pending_told)
+                break
+            except BaseException as exc:        # noqa: BLE001 - a handler's exit; the next try tells what is left
+                if caught is None:
+                    caught = exc
+    except BaseException as exc:                # noqa: BLE001 - a handler that ran between the tries
+        if caught is None:
+            caught = exc
+    try:                                        # the mask is set whatever a tell raised (HF-059)
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     except BaseException as exc:                # noqa: BLE001 - a pending signal's handler; the mask is set
         if caught is None:
