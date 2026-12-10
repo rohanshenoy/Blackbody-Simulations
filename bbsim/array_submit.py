@@ -32,15 +32,7 @@ line (exit 2):
 - the plan's own sbatch arguments pass ``licence_guard.check_user_sbatch_args`` and set none of the resources the plan
   sets itself (``PLAN_RESOURCE_OPTIONS``); a dependency is ``after[any|ok|notok]:JOBID[:JOBID...]``;
 - the script is the git blob of the recorded bridge commit with the recorded sha256 (``capture_script``): a commit or
-  a blob that is no longer there, or other bytes, refuses naming the commit, and the live file is never read;
-- a re-extraction (``rerun --indices I,J --reextract I=RECORD@SHA256 ...``, one ``--reextract`` per index; OR-058):
-  the captured array script holds the line ``array_plan.ARRAY_MODES_LINE``, without which it would run a full solve;
-  each record is a ``solved.json`` whose bytes have the given sha256 and fit the plan task
-  (``solve_record.record_problems``), and its job is a sealed source in its task's folder under the plan's jobs root
-  whose start.json names this plan and task and whose launch lease is released (``solve_record.source_problems``).
-  The source's working ``project/`` is never read. As a rerun it is not refused for a class already submitted, is not
-  in ``_unaccounted``, takes the stop's margin on ``--time`` and is admitted at the plan's cores with its throttle,
-  like any rerun (HF-057).
+  a blob that is no longer there, or other bytes, refuses naming the commit, and the live file is never read.
 
 Then ``Guard.submit`` reserves (an array its class throttle, at most its task count; a monitor or an assembly no slot),
 repeats admission under its lock and runs ``sbatch --parsable --export=ALL`` with the captured bytes on stdin and:
@@ -52,25 +44,18 @@ No script path, plan path or context is in argv: the job gets its context in sba
 ``--export=ALL`` passes on, ``BBSIM_CODE_DIR`` (``<RUN>/code``) and ``BBSIM_JOB`` (``encode_job``), beside the
 guard's ``BBSIM_LICENCE_GUARD`` and ``BBSIM_GUARD_RESERVATION``. Each admitted submission appends one JSON line to
 ``<RUN>/submissions.log``: {kind, class, id, utc, script, script_sha256, bridge_commit, reservation, admitted (true),
-plan_sha256, indices, rerun, dependency}, and a re-extraction's ``reextract`` map besides.
+plan_sha256, indices, rerun, dependency}.
 ``log_submission`` (the planner's ``--log-submission RUN KIND ID``) records a job submitted by hand with
 ``admitted: false``; it reserves nothing and grants no admission.
 
 ``BBSIM_JOB`` is unpadded base64url of compact UTF-8 JSON holding exactly ``JOB_KEYS``, so it matches
 ``^[A-Za-z0-9_-]+$`` and holds no ``=``, ``,``, space or quote whatever the values; ``plan`` and ``plan_sha256`` are
-never null. A re-extraction's context alone is versioned: ``JOB_KEYS`` plus ``schema`` (``JOB_SCHEMA``,
-``bbsim-array-job/2``) and ``reextract``, {index: {record, sha256, checkpoint_sha256}} for exactly its indices, the
-last the sha256 of the source's seal as read at submission. Every other submission keeps the legacy payload byte for
-byte; code that predates the map refuses the versioned payload rather than solve (OR-058). The guard's reservation
-context and the ``submissions.log`` line carry the same map; ``admitted_context`` reads a reservation's context back.
-A job reads one value with ``python -m bbsim.array_submit job-field NAME`` (``job_field``), run from
+never null. A job reads one value with ``python -m bbsim.array_submit job-field NAME`` (``job_field``), run from
 ``BBSIM_CODE_DIR``: it checks the plan's bytes against the context's sha256, ``BBSIM_CODE_DIR`` (the plan's worktree,
 the checkout this module was imported from, clean at the plan's commit), ``BBSIM_LICENCE_GUARD`` (the shared guard,
 the context's and the plan's ``guard_dir``) and the context against the plan, and refuses a value holding a newline,
 carriage return or NUL; a list prints one element per line (nothing for an empty list; an empty element is
-refused), null an empty line. ``job-field reextract_record`` and ``job-field reextract_sha256`` print this task's
-(``SLURM_ARRAY_TASK_ID``) record and its sha256 from a re-extraction's map, an empty line when the context holds none,
-and refuse a map without this task.
+refused), null an empty line.
 
 The assembly alone takes the assembler's ``--choose [PLAN_SHA256:]INDEX=JOB``, ``--allow-unqualified
 [PLAN_SHA256:]INDEX`` and ``--tree PATH`` (``assembly_args``; HF-057, OR-027), which reach its job as the context's
@@ -90,15 +75,14 @@ CLI (``--root`` names the shared guard, ``licence_guard.DEFAULT_ROOT``, its defa
 every command: OR-045): ``submit PLAN SHA256
 {array,monitor,assembly} [--class NAME] [--dependency DEP] [--choose C]... [--allow-unqualified A]... [--tree T]``
 (the last three the assembly's), full option names only; ``rerun PLAN SHA256 --indices I,J [--mem M] [--time T]
-[--qos Q] [--reextract I=RECORD@SHA256]...``, nothing else; ``throttle PLAN SHA256 ARRAY_ID THROTTLE``, a live
-throttle change of an array of this plan through ``Guard.change_throttle``, the only throttle change
-``submissions.log`` records (``python -m bbsim.licence_guard throttle`` changes it without a line there); ``remaining
-PLAN SHA256``, what remains of the plan's printed block after some of its jobs are in ``submissions.log``
-(``remaining_block``), its ids already admitted written out, ready to paste, which every STOP of the block prints;
-``job-field NAME``. ``submit`` and ``rerun`` print the job id alone on stdout. Exit codes: 2 refused before anything
-was reserved or submitted, 1 failed, 0 success. I1's probe and lock test are submitted by path through the guard and
-use none of this. Standard library at import; ``dataset_v2`` (numpy, pandas) only for a production array's reference
-check, and the planner's config and the record checks (numpy) only for a re-extraction.
+[--qos Q]``, nothing else; ``throttle PLAN SHA256 ARRAY_ID THROTTLE``, a live throttle change of an array of this plan
+through ``Guard.change_throttle``, the only throttle change ``submissions.log`` records (``python -m
+bbsim.licence_guard throttle`` changes it without a line there); ``remaining PLAN SHA256``, what remains of the plan's
+printed block after some of its jobs are in ``submissions.log`` (``remaining_block``), its ids already admitted written
+out, ready to paste, which every STOP of the block prints; ``job-field NAME``. ``submit`` and ``rerun`` print the job
+id alone on stdout. Exit codes: 2 refused before anything was reserved or submitted, 1 failed, 0 success. I1's probe
+and lock test are submitted by path through the guard and use none of this. Standard library at import;
+``dataset_v2`` (numpy, pandas) only for a production array's reference check.
 """
 from __future__ import annotations
 
@@ -120,21 +104,13 @@ from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from typing import Any
 
-from bbsim import array_plan, licence_guard, solve_record
+from bbsim import array_plan, licence_guard
 from bbsim.manifest import GIT_TIMEOUT_S, REPO_ROOT, EnvironmentState, EnvironmentStateError, environment_state
 
 CODE_DIR_ENV = "BBSIM_CODE_DIR"
 JOB_ENV = "BBSIM_JOB"
 JOB_KEYS = ("plan", "plan_sha256", "kind", "class", "script", "script_sha256", "bridge_commit", "extra_args",
             "code_commit", "guard_dir")
-# A re-extraction's job context is versioned: JOB_KEYS plus these two, its schema JOB_SCHEMA and its map of each
-# submitted index to {record, sha256, checkpoint_sha256} (OR-058). Every other context keeps exactly JOB_KEYS, which
-# code before the map reads; that code refuses the versioned one rather than run it as a solve.
-VERSIONED_KEYS = ("schema", "reextract")
-JOB_SCHEMA = "bbsim-array-job/2"
-REEXTRACT_ENTRY_KEYS = ("record", "sha256", "checkpoint_sha256")
-REEXTRACT_FIELDS = ("reextract_record", "reextract_sha256")      # job-field's names for this task's map entry
-JOB_FIELDS = JOB_KEYS + REEXTRACT_FIELDS
 WHATS = ("array", "monitor", "assembly")
 SCRIPTS = {"array": array_plan.ARRAY_SCRIPT, "monitor": array_plan.MONITOR_SCRIPT,
            "assembly": array_plan.ASSEMBLY_SCRIPT}
@@ -151,7 +127,6 @@ _JOB_ID = re.compile(r"[0-9]+")
 _DEPENDENCY = re.compile(r"(?:after|afterany|afterok|afternotok)(?::[0-9]+(?:_[0-9]+)?)+")
 _JOB_NAME = re.compile(r"bbsim_[A-Za-z0-9][A-Za-z0-9._-]*")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
-_INDEX = re.compile(r"0|[1-9][0-9]*")
 
 
 class SubmitError(RuntimeError):
@@ -224,44 +199,11 @@ def capture_script(bridge_repo: Path, commit: str, relpath: str, sha256: str) ->
 
 # --- the job's context ----------------------------------------------------------------------------------------------
 
-def _check_reextract(value: Any, where: str) -> dict:
-    """A re-extraction map: nonempty, each key a task index in canonical decimal, each entry exactly
-    ``REEXTRACT_ENTRY_KEYS``, its record an absolute path to a ``solved.json`` with no control character and its two
-    digests sha256s; returned sorted by index (OR-058)."""
-    if not isinstance(value, Mapping) or not value:
-        raise SubmitError(f"{where} must map each submitted index to its record, got {value!r}")
-    checked = {}
-    for key, entry in value.items():
-        if not isinstance(key, str) or not _INDEX.fullmatch(key):
-            raise SubmitError(f"{where} names the index {key!r}, which is not a task index in decimal")
-        if not isinstance(entry, Mapping) or set(entry) != set(REEXTRACT_ENTRY_KEYS):
-            raise SubmitError(f"{where} for task {key} must hold exactly {', '.join(REEXTRACT_ENTRY_KEYS)}, got "
-                              f"{entry!r}")
-        record = entry["record"]
-        if not isinstance(record, str) or not os.path.isabs(record) or _CONTROL.search(record) \
-                or os.path.basename(record) != solve_record.RECEIPT_NAME:
-            raise SubmitError(f"{where} for task {key} names the record {record!r}, which is not an absolute path to "
-                              f"a {solve_record.RECEIPT_NAME} without control characters")
-        for name in ("sha256", "checkpoint_sha256"):
-            if not isinstance(entry[name], str) or not _HEX64.fullmatch(entry[name]):
-                raise SubmitError(f"{where} for task {key} gives the {name} {entry[name]!r}, which is not a sha256")
-        checked[key] = {name: entry[name] for name in REEXTRACT_ENTRY_KEYS}
-    return {key: checked[key] for key in sorted(checked, key=int)}
-
-
 def _check_context(context: Any) -> dict:
-    """A job context, exactly ``JOB_KEYS`` (the legacy payload) or, for a re-extraction, ``JOB_KEYS`` plus
-    ``VERSIONED_KEYS`` with schema ``JOB_SCHEMA``, an array of a class and its map (OR-058)."""
     if not isinstance(context, Mapping):
         raise SubmitError(f"a job context is an object, got {type(context).__name__}")
     keys = set(context)
-    versioned = bool(keys & set(VERSIONED_KEYS))
-    if versioned and keys != set(JOB_KEYS + VERSIONED_KEYS):
-        expected = set(JOB_KEYS + VERSIONED_KEYS)
-        raise SubmitError(f"a versioned job context ({JOB_SCHEMA}) holds exactly "
-                          f"{', '.join(JOB_KEYS + VERSIONED_KEYS)}; missing {sorted(expected - keys)}, unexpected "
-                          f"{sorted(map(str, keys - expected))}")
-    if not versioned and keys != set(JOB_KEYS):
+    if keys != set(JOB_KEYS):
         raise SubmitError(f"a job context holds exactly {', '.join(JOB_KEYS)}; missing "
                           f"{sorted(set(JOB_KEYS) - keys)}, unexpected {sorted(map(str, keys - set(JOB_KEYS)))}")
     for name in ("plan", "guard_dir"):
@@ -283,30 +225,19 @@ def _check_context(context: Any) -> dict:
     extra = context["extra_args"]
     if not isinstance(extra, list) or not all(isinstance(a, str) for a in extra):
         raise SubmitError(f"the job context's extra_args must be a list of strings, got {extra!r}")
-    checked = {name: (list(context[name]) if name == "extra_args" else context[name]) for name in JOB_KEYS}
-    if versioned:
-        if context["schema"] != JOB_SCHEMA:
-            raise SubmitError(f"the job context's schema must be {JOB_SCHEMA}, got {context['schema']!r}")
-        if context["kind"] != "array" or not isinstance(context["class"], str):
-            raise SubmitError(f"only an array of a class re-extracts, but this versioned job context is a "
-                              f"{context['kind']} of class {context['class']!r}")
-        checked["schema"] = JOB_SCHEMA
-        checked["reextract"] = _check_reextract(context["reextract"], "the job context's reextract")
-    return checked
+    return {name: (list(context[name]) if name == "extra_args" else context[name]) for name in JOB_KEYS}
 
 
 def encode_job(context: Mapping) -> str:
-    """``context`` (exactly ``JOB_KEYS``, or a re-extraction's ``JOB_KEYS`` plus ``VERSIONED_KEYS``) as unpadded
-    base64url of compact UTF-8 JSON: only ``[A-Za-z0-9_-]``, so the value travels in the environment unchanged and no
-    shell, ``--export`` list or comma can split it."""
+    """``context`` (exactly ``JOB_KEYS``) as unpadded base64url of compact UTF-8 JSON: only ``[A-Za-z0-9_-]``, so the
+    value travels in the environment unchanged and no shell, ``--export`` list or comma can split it."""
     data = json.dumps(_check_context(context), separators=(",", ":"), ensure_ascii=False, sort_keys=True)
     return base64.urlsafe_b64encode(data.encode("utf-8")).rstrip(b"=").decode("ascii")
 
 
 def decode_job(text: str) -> dict:
     """The context ``encode_job`` made: only the unpadded base64url alphabet, the canonical encoding of UTF-8 JSON with
-    exactly ``JOB_KEYS`` or a re-extraction's versioned keys (``_check_context``); anything else raises
-    ``SubmitError``."""
+    exactly ``JOB_KEYS``; anything else raises ``SubmitError``."""
     if not isinstance(text, str) or not _JOB_TEXT.fullmatch(text):
         shown = text[:40] + "..." if isinstance(text, str) and len(text) > 40 else text
         raise SubmitError(f"{JOB_ENV} must be unpadded base64url, [A-Za-z0-9_-] only, got {shown!r}")
@@ -323,31 +254,6 @@ def decode_job(text: str) -> dict:
     except (UnicodeDecodeError, ValueError) as exc:
         raise SubmitError(f"{JOB_ENV} does not hold UTF-8 JSON: {exc}") from None
     return _check_context(context)
-
-
-def admitted_context(stored: Any) -> tuple[dict, dict | None]:
-    """The job context and the re-extraction map (None when there is none) of a reservation the guard admitted for
-    this module: ``stored`` is the reservation's ``context``, the job context ``submit`` encoded plus ``source``,
-    ``indices``, ``rerun`` and ``dependency``, and whatever the guard adds (its licence headroom reading), which is
-    left out. A legacy exact-key context reads as itself; a map must belong to a rerun and name exactly its indices
-    (OR-058). ``SubmitError`` otherwise."""
-    if not isinstance(stored, Mapping) or stored.get("source") != "bbsim.array_submit":
-        raise SubmitError("the reservation's context was not stored by python -m bbsim.array_submit")
-    missing = [name for name in ("indices", "rerun", "dependency") if name not in stored]
-    if missing:
-        raise SubmitError(f"the reservation's context lacks {', '.join(missing)}")
-    names = JOB_KEYS + (VERSIONED_KEYS if any(name in stored for name in VERSIONED_KEYS) else ())
-    context = _check_context({name: stored[name] for name in names if name in stored})
-    reextract = context.get("reextract")
-    if reextract is not None:
-        indices = stored["indices"]
-        if stored["rerun"] is not True:
-            raise SubmitError("the reservation's context holds a re-extraction map, but not as a rerun")
-        if not isinstance(indices, list) or not all(type(i) is int for i in indices) \
-                or set(reextract) != {str(i) for i in indices}:
-            raise SubmitError(f"the reservation's re-extraction map names tasks {', '.join(reextract)}, not its "
-                              f"indices {indices!r}")
-    return context, reextract
 
 
 # --- the plan --------------------------------------------------------------------------------------------------------
@@ -496,16 +402,15 @@ def _format_indices(indices: Sequence[int]) -> str:
     return ",".join(parts)
 
 
-def _check_reference(plan: Mapping, env: EnvironmentState, policy: str) -> Any:
+def _check_reference(plan: Mapping, env: EnvironmentState, policy: str) -> None:
     """A production array's HF-041 column-order reference, re-hashed and re-checked against the worktree's exporter
-    files and the installed PyAEDT, and returned as read; a probe plan records none and runs no schema-2 check (None).
-    """
+    files and the installed PyAEDT; a probe plan records none and runs no schema-2 check."""
     reference = _get(plan, "column_order_reference")
     if policy == "probe":
         if reference is not None:
             raise SubmitError("a probe plan takes no column-order reference (its schema-1 diagnostic writes no schema "
                               "2), but this plan records one")
-        return None
+        return
     if not isinstance(reference, Mapping):
         raise SubmitError(f"a production plan records the HF-041 column-order reference, but this one records "
                           f"{reference!r}")
@@ -528,7 +433,6 @@ def _check_reference(plan: Mapping, env: EnvironmentState, policy: str) -> Any:
     except (ValueError, OSError) as exc:
         raise SubmitError(f"the plan's column-order reference no longer fits its code and PyAEDT: {_one_line(exc)} "
                           "(HF-041)") from None
-    return parsed
 
 
 def _read_log(run_dir: Path) -> list[dict]:
@@ -703,84 +607,16 @@ def assembly_args(plan_path: Path, plan_sha256: str, plan: Mapping, choose: Sequ
     return args
 
 
-def _parse_reextract(values: Sequence[str]) -> dict[str, tuple[str, str]]:
-    """Each ``--reextract INDEX=RECORD@SHA256`` as {index: (record, sha256)}: the index in decimal, the record an
-    absolute path to a ``solved.json`` as spelled (it may hold ``=``; the digest follows the last ``@``), the sha256 of
-    its bytes; one per index (OR-058)."""
-    found: dict[str, tuple[str, str]] = {}
-    for value in values:
-        shown = f"--reextract {value!r} is not INDEX=RECORD@SHA256"
-        if not isinstance(value, str):
-            raise SubmitError(shown)
-        if _CONTROL.search(value):
-            raise SubmitError(f"{shown}: it holds a control character")
-        key, equals, rest = value.partition("=")
-        record, at, sha = rest.rpartition("@")
-        if not equals or not at or not record:
-            raise SubmitError(shown)
-        if not _INDEX.fullmatch(key):
-            raise SubmitError(f"{shown}: {key!r} is not a task index in decimal")
-        if not os.path.isabs(record):
-            raise SubmitError(f"{shown}: the record {record!r} is not an absolute path")
-        if os.path.basename(record) != solve_record.RECEIPT_NAME:
-            raise SubmitError(f"{shown}: the record {record!r} is not a solve record, a {solve_record.RECEIPT_NAME}")
-        if not _HEX64.fullmatch(sha):
-            raise SubmitError(f"{shown}: {sha!r} is not the record's sha256 (64 lowercase hex digits)")
-        if key in found:
-            raise SubmitError(f"--reextract names task {key} twice")
-        found[key] = (record, sha)
-    return found
-
-
-def _reextract_sources(plan: Mapping, plan_path: Path, plan_sha256: str, requested: Mapping[str, tuple[str, str]],
-                       reference: Any, guard_root: Path) -> dict:
-    """Each requested task's source, read once and checked before anything is reserved: its receipt and seal
-    (``solve_record.read_source_evidence``), the record against the plan task (``solve_record.record_problems``) and
-    the source job against its stem, its start.json, its sealed checkpoint and its released lease
-    (``solve_record.source_problems``). Never reads the source's ``project/``. Returns the map the job context
-    carries: {index: {record, sha256, checkpoint_sha256}}, the last the seal's sha256 as read (OR-058, HF-058(2))."""
-    found: dict[str, dict] = {}
-    refused: list[str] = []
-    for key in sorted(requested, key=int):
-        index, (record, sha) = int(key), requested[key]
-        job = os.path.dirname(record)
-        try:
-            evidence = solve_record.read_source_evidence(job)
-        except solve_record.RecoveryRefused as exc:
-            refused.append(f"task {index}'s source {job}: {_one_line(exc)}")
-            continue
-        try:
-            cfg = array_plan.task_config(plan, index)
-        except (ValueError, OSError, KeyError, TypeError) as exc:
-            refused.append(f"task {index}'s configuration cannot be built from the plan: {_one_line(exc)}")
-            continue
-        problems = solve_record.record_problems(evidence.receipt_bytes, sha, plan=plan, plan_path=plan_path,
-                                                plan_sha256=plan_sha256, index=index, cfg=cfg, reference=reference)
-        problems += solve_record.source_problems(job, plan=plan, plan_path=plan_path, plan_sha256=plan_sha256,
-                                                 index=index, guard_root=guard_root, receipt_sha256=sha,
-                                                 evidence=evidence)
-        if problems:
-            refused.append(f"task {index}'s record {record}: {'; '.join(problems)}")
-            continue
-        found[key] = {"record": record, "sha256": sha, "checkpoint_sha256": evidence.seal_sha256}
-    if refused:
-        raise SubmitError("no re-extraction is submitted: " + " | ".join(refused))
-    return found
-
-
 def submit(plan_path: Path, plan_sha256: str, what: str, *, class_name: str | None = None, indices: str | None = None,
            mem: str | None = None, time: str | None = None, qos: str | None = None, guard: Any,
            dependency: str | None = None, env: EnvironmentState | None = None, choose: Sequence[str] = (),
-           allow_unqualified: Sequence[str] = (), tree: str | os.PathLike | None = None,
-           reextract: Sequence[str] = ()) -> str:
+           allow_unqualified: Sequence[str] = (), tree: str | os.PathLike | None = None) -> str:
     """Submit one job of the plan through ``guard`` (the module docstring's checks, then ``Guard.submit``) and log it.
 
     ``what`` is ``array`` (``class_name`` and the class's indices; with ``indices`` a rerun of those, its class found
     from them), ``monitor`` or ``assembly``; ``mem``, ``time`` and ``qos`` replace the class's (or the monitor's or the
     assembly's) for this job; ``choose``, ``allow_unqualified`` and ``tree``, the assembly's alone, become its
-    ``extra_args`` (``assembly_args``). ``reextract``, a rerun's alone, holds one ``INDEX=RECORD@SHA256`` per index:
-    the rerun re-extracts each task from its solve record instead of solving it (the module docstring; OR-058).
-    ``env`` is the worktree's ``manifest.environment_state`` (read when None).
+    ``extra_args`` (``assembly_args``). ``env`` is the worktree's ``manifest.environment_state`` (read when None).
     Returns the job id. ``SubmitError`` and ``licence_guard.GuardRefused`` refuse with nothing reserved;
     ``GuardError`` is a failure with the reservation kept as the guard says; ``SubmissionNotLogged`` names a submitted
     job whose log line is missing."""
@@ -788,12 +624,6 @@ def submit(plan_path: Path, plan_sha256: str, what: str, *, class_name: str | No
         raise SubmitError(f"what must be one of {', '.join(WHATS)}, got {what!r}")
     if what != "assembly" and (choose or allow_unqualified or tree is not None):
         raise SubmitError(f"only the assembly takes --choose, --allow-unqualified and --tree; a {what} job does not")
-    requested = None
-    if reextract:
-        if what != "array" or indices is None:
-            raise SubmitError(f"--reextract is a rerun's (rerun --indices I,J --reextract I=RECORD@SHA256 ...), not "
-                              f"{'a class' if what == 'array' else 'a ' + what}'s submission")
-        requested = _parse_reextract(reextract)
     path, plan = read_plan(plan_path, plan_sha256)
     _check_root(plan, guard)
     state = _check_code(plan, env)
@@ -820,19 +650,8 @@ def submit(plan_path: Path, plan_sha256: str, what: str, *, class_name: str | No
     rerun = False
     extra: list[str] = []
     slots = 0
-    reference = None
     if what == "array":
         cls, chosen, rerun = _array_class(plan, class_name, indices)
-        if requested is not None:
-            wanted = {str(i) for i in chosen}
-            outside = sorted((key for key in requested if key not in wanted), key=int)
-            if outside:
-                raise SubmitError(f"--reextract names task {', '.join(outside)}, which is not in --indices {indices}: "
-                                  "one --reextract per index of the rerun")
-            lacking = sorted((key for key in wanted if key not in requested), key=int)
-            if lacking:
-                raise SubmitError(f"--reextract gives no record for task {', '.join(lacking)} of --indices {indices}: "
-                                  "one --reextract per index of the rerun")
         if not rerun:
             earlier = [line["id"] for line in _plan_arrays(lines, plan_sha256)
                        if line.get("class") == cls["name"] and line.get("rerun") is not True]
@@ -867,7 +686,7 @@ def submit(plan_path: Path, plan_sha256: str, what: str, *, class_name: str | No
             raise SubmitError(f"the installed PyAEDT {installed!r} is not the plan's {planned!r}; every task refuses "
                               "it before AEDT")
         _plan_check(array_plan._check_cores, guard, cores)
-        reference = _check_reference(plan, state, policy)
+        _check_reference(plan, state, policy)
     else:
         if class_name is not None or indices is not None:
             raise SubmitError(f"a {what} job takes no class or indices")
@@ -901,19 +720,9 @@ def submit(plan_path: Path, plan_sha256: str, what: str, *, class_name: str | No
     if not isinstance(scripts, Mapping) or relpath not in scripts:
         raise SubmitError(f"the plan records no bridge script {relpath}")
     data = capture_script(bridge, commit, relpath, scripts[relpath])
-    reextract_map = None
-    if requested is not None:
-        if not array_plan.has_array_modes_line(data):
-            raise SubmitError(f"the plan's array script {relpath} at bridge commit {commit} lacks the line "
-                              f"{array_plan.ARRAY_MODES_LINE!r}: it would run a full solve where a re-extraction is "
-                              "admitted, so none is submitted; a plan made before that line can rerun its tasks but "
-                              "not re-extract them (OR-058)")
-        reextract_map = _reextract_sources(plan, path, plan_sha256, requested, reference, guard.root)
     context = {"plan": str(path), "plan_sha256": plan_sha256, "kind": what, "class": cls["name"] if cls else None,
                "script": relpath, "script_sha256": scripts[relpath], "bridge_commit": commit, "extra_args": extra,
                "code_commit": _get(plan, "code", "commit"), "guard_dir": _get(plan, "guard_dir")}
-    if reextract_map is not None:
-        context.update(schema=JOB_SCHEMA, reextract=reextract_map)
     encoded = encode_job(context)
 
     argv = [f"--job-name={job_name}{JOB_NAME_SUFFIX[what]}", f"--comment={comment}"]
@@ -933,8 +742,6 @@ def submit(plan_path: Path, plan_sha256: str, what: str, *, class_name: str | No
               "script_sha256": scripts[relpath], "bridge_commit": commit, "reservation": guard.last_reservation_id,
               "admitted": True, "plan_sha256": plan_sha256, "indices": chosen,
               "rerun": rerun if what == "array" else None, "dependency": dependency}
-    if reextract_map is not None:
-        record["reextract"] = reextract_map
     try:
         _append_log(run_dir, record)
     except OSError as exc:
@@ -1141,15 +948,10 @@ def job_field(name: str, *, environ: Mapping[str, str] | None = None, root: Path
     """One value of the job's context, after checking the context against its plan, the code and the guard.
 
     ``environ`` is the job's environment (``os.environ``), ``root`` the shared guard (``licence_guard.DEFAULT_ROOT``),
-    ``module_root`` the checkout this module was imported from (tests name the plan's worktree).
-
-    ``name`` is one of ``JOB_KEYS`` or ``REEXTRACT_FIELDS``: ``reextract_record`` and ``reextract_sha256`` give this
-    task's entry of a re-extraction's map, the task being ``SLURM_ARRAY_TASK_ID``, and an empty value when the
-    context holds no map; a map without this task refuses, as does a map naming a task outside the context's class
-    for every name (OR-058)."""
+    ``module_root`` the checkout this module was imported from (tests name the plan's worktree)."""
     env = os.environ if environ is None else environ
-    if name not in JOB_FIELDS:
-        raise SubmitError(f"job-field takes one of {', '.join(JOB_FIELDS)}, not {name!r}")
+    if name not in JOB_KEYS:
+        raise SubmitError(f"job-field takes one of {', '.join(JOB_KEYS)}, not {name!r}")
     text = env.get(JOB_ENV)
     if not text:
         raise SubmitError(f"{JOB_ENV} is not set: this job was not submitted by python -m bbsim.array_submit")
@@ -1210,30 +1012,6 @@ def job_field(name: str, *, environ: Mapping[str, str] | None = None, root: Path
                           f"{', '.join(map(str, names))}")
     if context["kind"] != "array" and context["class"] is not None:
         raise SubmitError(f"a {context['kind']} job's context names no class, but this one names {context['class']!r}")
-    reextract = context.get("reextract")
-    if reextract is not None:
-        members = next((c.get("indices") for c in _get(plan, "classes")
-                        if isinstance(c, Mapping) and c.get("name") == context["class"]), None)
-        members = {str(i) for i in members} if isinstance(members, list) else set()
-        outside = [key for key in reextract if key not in members]
-        if outside:
-            raise SubmitError(f"the job context's re-extraction map names task {', '.join(outside)}, which is not in "
-                              f"class {context['class']}'s indices")
-
-    if name in REEXTRACT_FIELDS:
-        if reextract is None:
-            return ""
-        task = env.get("SLURM_ARRAY_TASK_ID")
-        if not isinstance(task, str) or not _INDEX.fullmatch(task):
-            raise SubmitError(f"SLURM_ARRAY_TASK_ID is {task!r}, not an array task index: this re-extraction's task "
-                              "cannot be told")
-        if task not in reextract:
-            raise SubmitError(f"the job context's re-extraction map has no entry for this task, SLURM_ARRAY_TASK_ID "
-                              f"{task} (it names {', '.join(reextract)})")
-        value = reextract[task]["record" if name == "reextract_record" else "sha256"]
-        if "\n" in value or "\r" in value or "\0" in value:
-            raise SubmitError(f"the job context's {name} holds a newline, carriage return or NUL")
-        return value
 
     raw = context[name]
     values = raw if isinstance(raw, list) else ["" if raw is None else str(raw)]
@@ -1275,9 +1053,6 @@ def _parser() -> argparse.ArgumentParser:
     r.add_argument("--mem", help="replaces the class's memory (OUT_OF_MEMORY)")
     r.add_argument("--time", help="replaces the class's asked time limit (TIMEOUT); 180 s is added to it")
     r.add_argument("--qos", help="replaces the class's QOS")
-    r.add_argument("--reextract", action="append", default=[], metavar="I=RECORD@SHA256",
-                   help="re-extract task I from its solve record (its solved.json and that file's sha256) instead of "
-                        "solving it; one per index of --indices (OR-058)")
     t = sub.add_parser("throttle", allow_abbrev=False, help="change the throttle of one of the plan's arrays")
     t.add_argument("plan", type=Path)
     t.add_argument("sha256")
@@ -1288,7 +1063,7 @@ def _parser() -> argparse.ArgumentParser:
     rest.add_argument("plan", type=Path)
     rest.add_argument("sha256")
     j = sub.add_parser("job-field", allow_abbrev=False, help="one value of this job's context, verified")
-    j.add_argument("name", choices=JOB_FIELDS)
+    j.add_argument("name", choices=JOB_KEYS)
     return p
 
 
@@ -1321,7 +1096,7 @@ def main(argv: list[str] | None = None, *, scheduler: Any = None, env: Environme
         if args.command == "rerun":
             what = "array"
             job = submit(args.plan, args.sha256, what, indices=args.indices, mem=args.mem, time=args.time,
-                         qos=args.qos, guard=guard, env=env, reextract=args.reextract)
+                         qos=args.qos, guard=guard, env=env)
         else:
             what = args.what
             job = submit(args.plan, args.sha256, what, class_name=args.class_name, dependency=args.dependency,

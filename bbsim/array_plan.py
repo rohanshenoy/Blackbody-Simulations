@@ -9,8 +9,7 @@ creates nothing until every check has passed; each refusal is one ``PlanError`` 
 - the code checkout is clean at the commit the plan records (``manifest.environment_state``, one seam, injected by the
   tests); the bridge is the checkout's sibling clone ``../bbridge`` and no other repository (``--scripts-dir`` may only
   name its ``scripts/hpc/hfss``; OR-044), with no uncommitted change to a tracked file and every script the plan names
-  in its ``HEAD``, the array script's blob holding the whole line ``ARRAY_MODES_LINE`` (``has_array_modes_line``), so
-  every plan made can re-extract a solved task (OR-058);
+  in its ``HEAD``;
 - the grid file parses with at most ``--max-array-size`` entries, and each task's effective step along l is at most
   c/(4f) (``frequency_grid``, OR-048);
 - the config loads with no ``solver.frequency_ghz`` and declares ``[acceptance] kind = "array_run"``, so a
@@ -137,9 +136,6 @@ ARRAY_SCRIPT = "run_frequency_array.sbatch"
 ASSEMBLY_SCRIPT = "assemble_dataset.sbatch"
 MONITOR_SCRIPT = "monitor_licences.sbatch"
 STOP_MARGIN_S = 180              # added to every class's asked time: the warning's lead plus Slurm's 60 s window (HF-059)
-# The array script's header line saying it runs a task's re-extraction when its job context names one: a script without
-# it would run a full solve for an admitted re-extraction, so neither the planner nor a re-extraction takes it (OR-058).
-ARRAY_MODES_LINE = "# bbsim-array-modes: plan reextract"
 MONITOR_MARGIN_S = 1800          # the monitor's default time is the plan's duration estimate plus 30 min
 # The resources the plan sets on every job itself, and the planner option that sets each: a --sbatch-arg may not set
 # them again, since sbatch would take one of the two values silently (submission refuses them too, HF-057).
@@ -573,17 +569,11 @@ def _sibling_bridge(repo: Path) -> Path:
     return Path(repo).resolve().parent / licence_guard.default_bridge_repo().name
 
 
-def has_array_modes_line(blob: bytes) -> bool:
-    """Whether the array script's bytes hold ``ARRAY_MODES_LINE`` as one whole line, byte for byte: an indented line,
-    one with more text, one ending in a carriage return or the line inside another does not count (OR-058)."""
-    return ARRAY_MODES_LINE.encode("utf-8") in bytes(blob).split(b"\n")
-
-
 def _bridge(scripts_dir: object, names: Sequence[str], repo: Path) -> dict:
     """The code checkout ``repo``'s sibling bridge clone, whose ``scripts/hpc/hfss`` ``scripts_dir`` names (default
     that folder): clean, with every named script in its ``HEAD``, recorded as {repo, commit, scripts {repo-relative
     path: sha256 of the HEAD blob}}. No other repository is taken, so no other repository's committed scripts can
-    reach sbatch through a plan (OR-044). The array script's blob must hold ``ARRAY_MODES_LINE`` (OR-058)."""
+    reach sbatch through a plan (OR-044)."""
     sibling = _sibling_bridge(repo)
     folder = Path(os.fspath(scripts_dir)) if scripts_dir is not None else sibling / licence_guard.BRIDGE_SCRIPTS_DIR
     try:
@@ -615,10 +605,6 @@ def _bridge(scripts_dir: object, names: Sequence[str], repo: Path) -> dict:
         if blob.returncode != 0:
             raise PlanError(f"the bridge clone {top} has no {rel} at its HEAD {commit}; every script the plan names "
                             "is committed there (OR-044)")
-        if name == ARRAY_SCRIPT and not has_array_modes_line(blob.stdout):
-            raise PlanError(f"the bridge clone {top}'s {rel} at its HEAD {commit} lacks the line {ARRAY_MODES_LINE!r}: "
-                            "without it the array script would run a full solve where a re-extraction is admitted, so "
-                            "no plan is made from it (OR-058)")
         scripts[rel] = hashlib.sha256(blob.stdout).hexdigest()
     return {"repo": str(top), "commit": commit, "scripts": scripts}
 

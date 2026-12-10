@@ -667,25 +667,6 @@ def _read_json(path: Path) -> tuple[Any, str | None]:
         return None, f"{path.name} unreadable: {exc}"
 
 
-def read_lease(root: str | os.PathLike, lease_id: str) -> dict:
-    """One lease record of the guard at ``root``, as stored, read without the lock (each record is replaced whole) and
-    without writing anything: for a reader outside the guard, the solve record's source lease check (HF-058(2),
-    OR-058). ``GuardRefused`` for a malformed id or a missing record, ``GuardError`` for an unreadable or malformed
-    one."""
-    if not isinstance(lease_id, str) or not _LEASE_ID.fullmatch(lease_id):
-        raise GuardRefused(f"{lease_id!r} is not a lease id (l<UTC time>-<8 hex digits>, from status --job)")
-    leases = Path(root) / "leases"
-    path = leases / f"{lease_id}.json"
-    rec, error = _read_json(path)
-    if rec is None and error is None:
-        raise GuardRefused(f"there is no lease {lease_id} in {leases}")
-    if error is not None or not isinstance(rec, dict) or rec.get("id") != lease_id \
-            or not isinstance(rec.get("state"), str) or not isinstance(rec.get("processes"), list) \
-            or not isinstance(rec.get("events"), list):
-        raise GuardError(f"lease record {path} is unreadable or malformed ({error or 'fields'})")
-    return rec
-
-
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     try:
@@ -1762,13 +1743,6 @@ def _signals_blocked() -> _SignalBlock:
     return _SignalBlock()
 
 
-def hold_stop_signals() -> _SignalBlock:
-    """The guard's signal hold for a caller outside the guard: ``_signals_blocked``, with its main-thread recorder.
-    The runner holds TERM and USR1 across the solve's checked save and the publication of its solve record, so a stop
-    in between is taken at ``lift``, once both are durable or one has failed (HF-059, OR-058)."""
-    return _signals_blocked()
-
-
 @contextmanager
 def _signals_open() -> Iterator[None]:
     """For a wait between lock attempts: the signal state found before this thread's outermost block (its mask and,
@@ -2598,7 +2572,15 @@ class Guard:
 
     def lease(self, lease_id: str) -> dict:
         """A lease record as stored (read without the lock: records are replaced atomically)."""
-        return read_lease(self.root, lease_id)
+        path = self._lease_file(lease_id)
+        rec, error = _read_json(path)
+        if rec is None and error is None:
+            raise GuardRefused(f"there is no lease {lease_id} in {self._leases}")
+        if error is not None or not isinstance(rec, dict) or rec.get("id") != lease_id \
+                or not isinstance(rec.get("state"), str) or not isinstance(rec.get("processes"), list) \
+                or not isinstance(rec.get("events"), list):
+            raise GuardError(f"lease record {path} is unreadable or malformed ({error or 'fields'})")
+        return rec
 
     def _new_lease_id(self) -> str:
         while True:
