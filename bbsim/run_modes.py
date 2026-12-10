@@ -25,7 +25,7 @@ One job builds the bore and solves its ports, in its own directory ``<root>/<dat
    reason stays in the record.
 7. AEDT's temp directory is restored, ``modes.csv`` is written and self-checked (``bbsim.modes``), and
    ``modes_manifest.json`` records the run. Its top-level ``acceptance`` block, {bore_um: the bore's diameter in um,
-   rho_ohm_m: 1/sigma, null for a pec wall}, is what the bridge script hands to the acceptance check.
+   rho_ohm_m: 1/sigma, null for a pec wall}, is what the cluster's Slurm script hands to the acceptance check.
 
 Exit codes: 0, every self-check row of fail severity passed; 1, a self-check failed (the CSV is written), or a read, a
 write or the self-check itself failed after a finished solve (the solved project, AEDT's messages and a manifest whose
@@ -137,8 +137,8 @@ def bore_diameter_um(cfg: ModesConfig) -> float:
 
 
 def acceptance_block(cfg: ModesConfig) -> dict[str, float | None]:
-    """The manifest's ``acceptance`` block, which the bridge script reads: the bore's diameter in um and the wall's
-    resistivity 1/sigma in ohm m (None for a pec wall)."""
+    """The manifest's ``acceptance`` block, which the cluster's Slurm script reads: the bore's diameter in um and the
+    wall's resistivity 1/sigma in ohm m (None for a pec wall)."""
     rho = None if cfg.wall.kind == "pec" else 1.0 / float(cfg.wall.conductivity_s_per_m)
     return {"bore_um": bore_diameter_um(cfg), "rho_ohm_m": rho}
 

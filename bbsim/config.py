@@ -289,7 +289,8 @@ _FACE_FIELDS = {"entrance_face", "exit_face"}
 def _coerce(name: str, value: Any, where: str) -> Any:
     if name == "reference_job":
         # Optional: None stays None. A path is made absolute from the loading directory (the checkout, for the
-        # bridge scripts), not the TOML's, and kept as written otherwise; comparisons resolve both sides (CDX-039).
+        # cluster's Slurm scripts), not the TOML's, and kept as written otherwise; comparisons resolve both sides
+        # (CDX-039).
         if value is None:
             return None
         if not isinstance(value, str) or not value.strip():

@@ -24,7 +24,7 @@ WALL_KINDS = ("pec", "finite_conductivity")
 MIN_CUTOFF_DISTANCE = 0.01
 EXTRA_MODES = 2
 MAX_PORT_MODES = 25         # AEDT 2025 R2 refuses a wave port with more: "The number of modes must be between 1 and 25"
-                            # (the bridge's HFSS RESULTS section 24; OR-053)
+                            # (the HPC run log, section 24; OR-053)
 
 
 def _finite(name: str, value: Any) -> float:

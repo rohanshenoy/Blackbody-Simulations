@@ -111,11 +111,12 @@ working directory, cluster short options or separate heterogeneous-job component
 resolved root) and ``RESERVATION_ENV``. An inherited or explicit ``GUARD_ENV`` or a plan's ``guard_dir`` that resolves
 to another directory refuses before anything is reserved, so a second guard cannot bypass the cap.
 
-Path mode (the CLI's ``submit``, and ``Guard.submit`` without stdin; OR-044, HF-058(3)): one script, one of
-``PATH_MODE_SCRIPTS``, whose real path lies in the bridge clone's ``scripts/hpc/hfss/``, tracked there and byte-equal
-to its ``HEAD`` blob, then literal script arguments. The bridge clone is only the sibling ``../bbridge`` of the checkout
-this module runs from: no caller can name another repository, whose own committed edits would pass every check. Its
-kind and slots follow the script.
+Path mode (``Guard.submit`` without stdin; OR-044, HF-058(3)): the caller hands in ``script``, a ``VerifiedScript``
+it has checked (its resolved path, its bytes, the kind and slots it goes as, and the facts recorded as
+``path_script``). The guard refuses a submission without stdin that has none, a script argument that does not resolve
+to the verified path, a file whose bytes changed since the check, and a kind or slots other than the script's; then
+it submits the resolved path. Which scripts may go by path, and from where, is the caller's rule: this module has no
+path-mode command of its own.
 
 The two-node lock test (``lock-test-worker``, ``lock-test-check``): each worker refuses unless this checkout is clean
 and at the recorded commit, waits at a barrier until the expected number of distinct hosts has announced itself, then
@@ -158,7 +159,6 @@ GUARD_ENV = "BBSIM_LICENCE_GUARD"
 RESERVATION_ENV = "BBSIM_GUARD_RESERVATION"
 DEFAULT_ROOT = Path("/resnick/groups/golwala/rshenoy/bbsim/licence-guard")
 HFSS_CHECKOUT = Path(__file__).resolve().parents[1]
-BRIDGE_SCRIPTS_DIR = Path("scripts/hpc/hfss")
 
 LOCK_POLL_S = 0.2
 SCHEDULER_TIMEOUT_S = 30.0
@@ -184,17 +184,6 @@ QUEUE_STATES = "PD,R,CG,S,CF,ST,RQ,SO"
 PENDING_QUEUE_STATES = frozenset({"PENDING"})             # every other listed state is an active task
 TERMINAL_STATES = frozenset({"BOOT_FAIL", "CANCELLED", "COMPLETED", "DEADLINE", "FAILED", "NODE_FAIL",
                              "OUT_OF_MEMORY", "PREEMPTED", "REVOKED", "TIMEOUT"})
-
-# Path mode: script name -> (kind, slots). The single-solve, modes and re-export wrappers, and I1's and I2b's
-# zero-slot scripts.
-PATH_MODE_SCRIPTS = {
-    "run_frequency.sbatch": ("single", 1),
-    "run_modes.sbatch": ("single", 1),          # the fibre bore's ports-only mode run (OR-053)
-    "reexport.sbatch": ("reexport", 1),
-    "probe_cluster.sbatch": ("monitor", 0),
-    "guard_lock_contention.sbatch": ("monitor", 0),
-    "scope_check.sbatch": ("monitor", 0),
-}
 
 USER_VALUE_OPTIONS = ("--nodelist", "--constraint", "--exclude", "--begin", "--account", "--partition",
                       "--cpus-per-task", "--mem", "--time", "--qos", "--nodes", "--ntasks", "--ntasks-per-node")
@@ -885,72 +874,32 @@ def script_directive_problems(script: bytes) -> list[str]:
 
 # --- path mode ------------------------------------------------------------------------------------------------
 
-@dataclass(frozen=True)
-class PathScript:
-    """A path-mode script the guard verified in the bridge clone."""
+class VerifiedScript(Protocol):
+    """A script its caller verified for a submission by path: the guard submits ``path`` and records ``facts()``."""
 
     path: Path
     name: str
-    rel: str
     kind: str
     slots: int
-    sha256: str
-    bridge_repo: Path
-    bridge_commit: str
-    data: bytes = field(repr=False, default=b"")
+    data: bytes
 
-    def facts(self) -> dict:
-        return {"path": str(self.path), "rel": self.rel, "sha256": self.sha256, "bridge_repo": str(self.bridge_repo),
-                "bridge_commit": self.bridge_commit}
+    def facts(self) -> dict: ...
 
 
-def default_bridge_repo() -> Path:
-    """The bridge clone beside this checkout, ``../bbridge`` (OR-044): the only one path mode takes.
-
-    No caller can name another: a repository passed in would carry its own committed scripts past every check.
-    """
-    return HFSS_CHECKOUT.parent / "bbridge"
-
-
-def check_path_mode_script(script: str | os.PathLike) -> PathScript:
-    """The script, if its real path is a listed script of the bridge clone's folder, tracked and equal to HEAD."""
-    bridge = default_bridge_repo()
+def _check_verified_script(script: VerifiedScript, argument: str) -> None:
+    """The script argument resolves to the verified path, and the file there still holds the verified bytes."""
     try:
-        bridge_real = bridge.resolve(strict=True)
+        real = Path(argument).resolve(strict=True)
     except (OSError, RuntimeError) as exc:
-        raise GuardRefused(f"the bridge clone {bridge} cannot be reached: {exc}") from exc
-    folder = bridge_real / BRIDGE_SCRIPTS_DIR
+        raise GuardRefused(f"script {argument} does not exist: {exc}") from exc
+    if real != Path(script.path):
+        raise GuardRefused(f"script {argument} resolves to {real}, not to the verified {script.path}")
     try:
-        real = Path(script).resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        raise GuardRefused(f"script {script} does not exist: {exc}") from exc
-    if real.parent != folder:
-        raise GuardRefused(f"script {script} resolves to {real}, outside the bridge clone's {folder}")
-    if real.name not in PATH_MODE_SCRIPTS:
-        raise GuardRefused(f"script {real.name} is not one of {', '.join(PATH_MODE_SCRIPTS)}, the scripts the guard "
-                           "submits by path")
-    if not real.is_file():
-        raise GuardRefused(f"script {real} is not a file")
-    top = _git(bridge_real, "rev-parse", "--show-toplevel")
-    if top.returncode != 0 or Path(top.stdout.decode().strip()).resolve() != bridge_real:
-        raise GuardRefused(f"{bridge_real} is not the root of a git repository, so it cannot be the bridge clone")
-    rel = real.relative_to(bridge_real).as_posix()
-    if _git(bridge_real, "ls-files", "--error-unmatch", "--", rel).returncode != 0:
-        raise GuardRefused(f"script {rel} is not tracked in the bridge clone {bridge_real}")
-    blob = _git(bridge_real, "cat-file", "blob", f"HEAD:{rel}")
-    if blob.returncode != 0:
-        raise GuardRefused(f"script {rel} has no blob at the bridge clone's HEAD: "
-                           f"{blob.stderr.decode(errors='replace').strip()}")
-    data = real.read_bytes()
-    if data != blob.stdout:
-        raise GuardRefused(f"script {rel} differs from its HEAD blob in the bridge clone; commit or restore it")
-    head = _git(bridge_real, "rev-parse", "HEAD")
-    if head.returncode != 0:
-        raise GuardRefused(f"the bridge clone {bridge_real} has no HEAD commit")
-    kind, slots = PATH_MODE_SCRIPTS[real.name]
-    return PathScript(path=real, name=real.name, rel=rel, kind=kind, slots=slots,
-                      sha256=hashlib.sha256(data).hexdigest(), bridge_repo=bridge_real,
-                      bridge_commit=head.stdout.decode().strip(), data=data)
+        data = real.read_bytes()
+    except OSError as exc:
+        raise GuardRefused(f"script {real} cannot be read: {exc}") from exc
+    if data != bytes(script.data):
+        raise GuardRefused(f"script {real} changed since it was verified")
 
 
 # --- the launch scope on this host: /proc and the cgroup filesystem -------------------------------------------
@@ -1800,7 +1749,7 @@ class Guard:
         # lock attempt and settle poll, so that a later signal's tightening reaches the wait under way (HF-059).
         self.deadline: Callable[[], float | None] = deadline if deadline is not None else _no_deadline
         self.last_reservation_id: str | None = None
-        self.last_path_script: PathScript | None = None
+        self.last_path_script: VerifiedScript | None = None
         self._depth = 0
         self._nonce: str | None = None
 
@@ -2346,12 +2295,13 @@ class Guard:
 
     # admission
     def submit(self, *, kind: str, slots: int, cap: int, argv: list[str], stdin: bytes | None = None,
-               env: Mapping[str, str] | None = None, context: dict) -> str:
+               env: Mapping[str, str] | None = None, context: dict, script: VerifiedScript | None = None) -> str:
         """Reserve, run ``sbatch --parsable --export=ALL <argv>`` and bind the returned job id, under one lock.
 
-        By path (``stdin`` None) the script is verified as ``check_path_mode_script`` verifies it, whoever calls:
-        ``kind`` and ``slots`` must be the script's, sbatch gets its resolved path, and the context records the
-        verified facts as ``path_script`` (also ``last_path_script``). Any interruption of sbatch, an exception or
+        By path (``stdin`` None) only with ``script``, a script the caller verified: the script argument must resolve
+        to its path and hold its bytes, ``kind`` and ``slots`` must be the script's, sbatch gets its resolved path, and
+        the context records its facts as ``path_script`` (also ``last_path_script``). Without ``script`` nothing is
+        submitted by path. Any interruption of sbatch, an exception or
         not, leaves the reservation uncertain.
         """
         _check_kind_slots(kind, slots)
@@ -2361,6 +2311,11 @@ class Guard:
         extras = _check_env_extras(env)
         if stdin is not None and not isinstance(stdin, (bytes, bytearray)):
             raise GuardRefused("stdin must be the captured script's bytes")
+        if stdin is not None and script is not None:
+            raise GuardRefused("a submission takes stdin or a verified script, not both")
+        if stdin is None and script is None:
+            raise GuardRefused("a submission without stdin needs a script its caller verified; nothing is submitted "
+                               "by path otherwise")
         argv = list(argv)
         options, index = _split_internal(argv, stdin_mode=stdin is not None)
         _check_array(kind, slots, options)
@@ -2368,7 +2323,8 @@ class Guard:
         if stdin is not None:
             data = bytes(stdin)
         else:
-            verified = check_path_mode_script(argv[index])
+            verified = script
+            _check_verified_script(verified, argv[index])
             if (kind, slots) != (verified.kind, verified.slots):
                 raise GuardRefused(f"{verified.name} is submitted as --kind {verified.kind} --slots {verified.slots}, "
                                    f"not --kind {kind} --slots {slots}")
@@ -3083,9 +3039,9 @@ def settle_lease(guard: Guard, lease_id: str, *, wait_s: float, poll_s: float | 
     A stop's deadline (the guard's ``deadline``, set by a signal in the way out) found while the scope is not seen
     stopped, or a lock wait it cut (``LockWindowClosed``), hands the lease over to ``stop_lease_scope`` on this
     settle's clock, not to a shorter passive wait (HF-059): a survivor of ``release_desktop`` is signalled, and the
-    lease is released by verified cleanup or stays held as it is, never retained, with the bridge README's L-1 and L-2
-    logged. The answer is then the stop's release; its report is kept on a ``LaunchLease`` as ``stop_report``, beside
-    the run's own result, which the settle never changes (HF-059, HF-058(2))."""
+    lease is released by verified cleanup or stays held as it is, never retained, with the operator's scope check and
+    release (L-1 and L-2) logged. The answer is then the stop's release; its report is kept on a ``LaunchLease`` as
+    ``stop_report``, beside the run's own result, which the settle never changes (HF-059, HF-058(2))."""
     wait = _check_wait(wait_s, "wait_s")
     poll = CLEANUP_POLL_S if poll_s is None else _check_wait(poll_s, "poll_s")
     start = time.monotonic()
@@ -3148,10 +3104,10 @@ def stop_lease_scope(guard: Guard, lease_id: str, *, deadline: Callable[[], floa
 
     A lease never launched (no scope recorded) goes straight to 5 (CDX-052). A scope not seen empty, a closed lock
     window (``LockWindowClosed``), a release that observes the scope otherwise under the lock, or any error leaves the
-    lease held as it is, with no ``retain_lease``, and the log names the bridge README's L-1 and L-2. Without a deadline
-    (no stop recorded) the stop bounds itself at ``CLEANUP_WAIT_S``. Known limit: the margin bounds when
-    ``release_lease`` starts, not how long its verification and record writes take; a shared-storage stall there that
-    outlives SIGKILL leaves the guard lock to K-1 and K-2, as for any crashed owner.
+    lease held as it is, with no ``retain_lease``, and the log names the operator's scope check and release (L-1 and
+    L-2). Without a deadline (no stop recorded) the stop bounds itself at ``CLEANUP_WAIT_S``. Known limit: the margin
+    bounds when ``release_lease`` starts, not how long its verification and record writes take; a shared-storage stall
+    there that outlives SIGKILL leaves the guard lock to K-1 and K-2, as for any crashed owner.
 
     Returns {outcome ``verified_cleanup`` or ``held``, killed (every signal attempted, in order: pid, start, comm, why,
     signal, sent), survivors (the live processes of the last scope read: pid, start, comm), scope_empty_after_s,
@@ -3249,8 +3205,8 @@ def stop_lease_scope(guard: Guard, lease_id: str, *, deadline: Callable[[], floa
         return report
     scope = rec.get("scope") if isinstance(rec.get("scope"), dict) else {}
     log.warning("stop: launch lease %s kept held after %.1f s, neither released nor retained: %s. It holds its solve "
-                "slot until the bridge README's L-1 (scope_check.sbatch on host %s) shows SCOPE EMPTY and its L-2 "
-                "releases it: python -m bbsim.licence_guard --root %s scope-check %s on that host, then release %s "
+                "slot until a scope check on host %s (L-1) shows SCOPE EMPTY and the logged release (L-2) "
+                "frees it: python -m bbsim.licence_guard --root %s scope-check %s on that host, then release %s "
                 "--confirm-cleanup REASON", lease_id, report["seconds_used"], report["reason"],
                 scope.get("host") or "of the lease", guard.root, lease_id, lease_id)
     return report
@@ -3652,11 +3608,8 @@ def _parser() -> argparse.ArgumentParser:
     which.add_argument("--job", metavar="JOBID",
                        help="the launch leases of a Slurm job, or of an array by its parent id: state, "
                             "cleanup_waited_s and outcome of each")
-    submit = sub.add_parser("submit", help="submit one script of the bridge clone ../bbridge by path: submit "
-                                           "--kind K --slots N --cap N -- <sbatch options> <script> [script args]")
-    submit.add_argument("--kind", choices=KINDS, required=True)
-    submit.add_argument("--slots", type=int, required=True)
-    submit.add_argument("--cap", type=int, required=True)
+    sub.add_parser("submit", help="not in this module: a submission by path goes through the tool that verifies its "
+                                   "script")
     throttle = sub.add_parser("throttle", help="change a guarded array's throttle")
     throttle.add_argument("parent")
     throttle.add_argument("throttle", type=int)
@@ -3703,23 +3656,6 @@ def _check_inherited_root(root: Path) -> None:
                            "the shared cap")
 
 
-def _cmd_submit(args: argparse.Namespace, guard: Guard, sbatch_args: list[str]) -> int:
-    options, script, script_args = split_user_sbatch_args(sbatch_args)
-    check_user_sbatch_args(options)
-    if script is None:
-        raise GuardRefused("submit names one bridge script after the sbatch options")
-    context = {"source": "submit by path", "sbatch_options": options, "script_args": script_args,
-               "cwd": os.getcwd()}
-    job = guard.submit(kind=args.kind, slots=args.slots, cap=args.cap, argv=[*options, script, *script_args],
-                       context=context)
-    verified = guard.last_path_script
-    print(job)
-    print(f"licence_guard: submitted {verified.name} as job {job}, reservation {guard.last_reservation_id} "
-          f"({args.kind}, {args.slots} slot(s), cap {args.cap}); bridge {verified.bridge_commit}, script sha256 "
-          f"{verified.sha256}", file=sys.stderr)
-    return 0
-
-
 def main(argv: list[str] | None = None, *, scheduler: Scheduler | None = None, observer: Any = None,
          licences: LicenceServer | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -3729,12 +3665,17 @@ def main(argv: list[str] | None = None, *, scheduler: Scheduler | None = None, o
         argv, sbatch_args = argv[:cut], argv[cut + 1:]
     parser = _parser()
     try:
-        args = parser.parse_args(argv)
+        args, unknown = parser.parse_known_args(argv)
+        if unknown and args.command != "submit":     # submit refuses below, whatever follows it
+            parser.error(f"unrecognized arguments: {' '.join(unknown)}")
     except SystemExit as exc:             # argparse has printed its message
         return 2 if exc.code else 0
     try:
-        if (args.command == "submit") != (sbatch_args is not None):
-            raise GuardRefused("submit, and only submit, takes '--' followed by the sbatch options and the script")
+        if args.command == "submit":
+            raise GuardRefused("this module has no path-mode submit: a submission by path goes through the tool that "
+                               "verifies its script and hands it to Guard.submit")
+        if sbatch_args is not None:
+            raise GuardRefused("no command of this module takes '--'")
         if args.command == "lock-test-check":
             ok, lines = check_lock_test(args.test_dir, hosts=args.hosts, iterations=args.iterations,
                                         min_switches=args.min_switches)
@@ -3767,8 +3708,6 @@ def main(argv: list[str] | None = None, *, scheduler: Scheduler | None = None, o
                 return 0
             print(format_usage(guard.root, guard.usage()))
             return 0
-        if args.command == "submit":
-            return _cmd_submit(args, guard, sbatch_args)
         if args.command == "throttle":
             guard.change_throttle(args.parent, args.throttle, cap=args.cap)
             print(f"THROTTLE {args.parent} {args.throttle}")
