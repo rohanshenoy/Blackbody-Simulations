@@ -16,16 +16,23 @@ PyAEDT passes no batch options, so AEDT takes its TempDirectory from per-user se
 Every mode logs what AEDT reports at session start and records it as ``previous``. A requested directory that AEDT
 does not report back, or a temp-directory call that raises, is a warning, or with ``strict`` an ``AedtTempError``.
 The record is ``{mode, requested, previous, reported, restored, restore_target}``.
+
+Under a recorded stop (``bbsim.stop``, HF-059) the task-mode restore makes no AEDT call: it is skipped and logged, and
+the record gains ``restore_skipped`` = {host, cfg, before, set, restore_target}, for the stop's own record. The host's
+per-host .cfg then keeps the job's directory until an operator sets it back.
 """
 from __future__ import annotations
 
 import logging
 import os
+import socket
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from bbsim import stop
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +40,8 @@ MODES = ("off", "task", "env")
 JOB_FIELD = "{job}"          # a path template's placeholder for the job directory
 JOB_SUBDIR = "aedt_temp"     # the directory task and env mode make inside the job
 ENV_VARS = ("TMPDIR", "TMP")
+# Where AEDT 2025 R2 keeps a host's TempDirectory: one .cfg per host in this folder (the operator's grep reads it)
+CFG_PATTERN = "~/Ansoft/ElectronicsDesktop2025.2/config/*.cfg"
 
 
 class AedtTempError(RuntimeError):
@@ -155,7 +164,8 @@ def around_session(hfss: Any, settings: TempSettings, job_root: Path) -> Iterato
     """Inside the AEDT session: read and log what AEDT reports as its temp directory (``previous``, every mode); in
     task mode point it at the requested directory and read it back, and when the block ends, whatever ends it (an
     exception, ``SystemExit`` from SIGTERM), set it to ``settings.restore``; in env mode read back what AEDT took from
-    TMPDIR. Yields the record; ``restore`` may complete it earlier, before the run writes its manifest."""
+    TMPDIR. Yields the record; ``restore`` may complete it earlier, before the run writes its manifest. Under a recorded
+    stop the restore is skipped, with no AEDT call (``restore``)."""
     record = _record(settings, job_root)
     previous_error = None
     try:
@@ -179,7 +189,7 @@ def around_session(hfss: Any, settings: TempSettings, job_root: Path) -> Iterato
             else:
                 log.info("AEDT temp directory at session start: %s (mode off: left as it is)", record["previous"])
         yield record
-    except BaseException:
+    except BaseException:                       # a stop's SystemExit included: restore then skips, with no AEDT call
         restore(hfss, settings, record, quiet=True)
         raise
     else:
@@ -212,12 +222,32 @@ def _point_at_job(hfss: Any, settings: TempSettings, record: dict[str, Any],
         _problem(settings, message, exc)
 
 
+def _skip_for_the_stop(settings: TempSettings, record: dict[str, Any]) -> None:
+    """Record and log, once, the task-mode restore a stop skipped: this host, where its .cfg is, what AEDT reported
+    before the run, what the run set and the restore value the operator sets it back to."""
+    if record.get("restore_skipped") is not None:
+        return
+    host = socket.gethostname()
+    record["restore_skipped"] = {"host": host, "cfg": CFG_PATTERN, "before": record["previous"],
+                                 "set": record["requested"], "restore_target": settings.restore}
+    log.warning("AEDT temp directory: the restore to %s is skipped for the stop (no AEDT call after a stop, HF-059). "
+                "The per-host .cfg of %s (%s) may still name %s, set by this run (before it: %s). Operator's restore: "
+                "with no AEDT of ours running on %s, set its tempdirectory line back to '%s'", settings.restore, host,
+                CFG_PATTERN, record["requested"], record["previous"], host, settings.restore)
+
+
 def restore(hfss: Any, settings: TempSettings, record: dict[str, Any], *, quiet: bool = False) -> None:
     """Task mode: set AEDT's temp directory to ``settings.restore`` and record what AEDT reports back as ``restored``.
     It acts once: the runner calls it after the run's last AEDT call, before the manifest is written, so the manifest
     records the outcome, and ``around_session`` calls it again on the way out, which acts only if no read-back was
-    recorded. A failure is a warning, or with ``strict`` an ``AedtTempError`` unless ``quiet``."""
+    recorded. A failure is a warning, or with ``strict`` an ``AedtTempError`` unless ``quiet``.
+
+    Under a recorded stop it makes no AEDT call (HF-059): the restore is skipped, logged once with the operator's own
+    restore, and recorded as ``record["restore_skipped"]``."""
     if settings.mode != "task" or record["restored"] is not None:
+        return
+    if stop.current() is not None:
+        _skip_for_the_stop(settings, record)
         return
     target = settings.restore
     try:

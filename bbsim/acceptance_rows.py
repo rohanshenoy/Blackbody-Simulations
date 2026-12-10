@@ -1,5 +1,5 @@
 """The check-row pieces the acceptance CLIs share (``bbsim.reexport_check``, ``bbsim.grid_acceptance``,
-``bbsim.run_acceptance``).
+the job array's array_run checker).
 
 A refusal type for input a row cannot accept; readers of a finite number, a nested key and a JSON object that refuse
 as such; the relative difference of two numbers; the matcher of a per-key record list to the declared keys; a

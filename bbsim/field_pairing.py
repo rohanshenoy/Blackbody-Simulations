@@ -149,7 +149,7 @@ def declared_keys(sidecar: Mapping, where: str) -> list[tuple[float, float]]:
 def schema1_grid(record: object, where: str) -> ExitGrid:
     """A schema-1 ``exit_field.grid`` (min, max, count per axis; a step only if declared) as a ``declared_grid``,
     the step derived as (max - min) / (count - 1); ``PairingRefused`` otherwise. The array_run probe policy
-    (``bbsim.run_acceptance``) reads a schema-1 lattice with it too, so one schema-1 lattice rule serves both."""
+    (the job array's array_run checker) reads a schema-1 lattice with it too, so one schema-1 lattice rule serves both."""
     full: dict[str, dict] = {}
     for axis in ("y_e", "z_e"):
         at = f"{where}.{axis}"

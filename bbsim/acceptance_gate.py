@@ -39,17 +39,19 @@ scoped to the plan's own assembler: ``report_problems(..., waive={"convergence"}
 report whose only failed row is ``convergence``, recorded as waivable, beside a passed ``convergence.records``.
 
 Did the run converge? (OR-027, CDX-025.) ``convergence_problems`` is the assembly's convergence gate, the one
-implementation the bridge's ``assemble_tree.sbatch`` and ``bbsim.assemble`` share: every expected polarization's
+implementation the cluster's ``assemble_tree.sbatch`` and the array assembler share: every expected polarization's
 record in ``solver.convergence_qualification`` complete and well typed (the runner's projection of
 ``bbsim.convergence.qualify``, ``CONVERGENCE_RECORD_FIELDS``), finite nonnegative achieved deltas, the configured
 target, verdicts consistent with their own fields and with the aggregate ``solver.qualified``. Only an ordinary
 failure to qualify (a missed target, or AEDT's own ``Converged : No``) on otherwise usable evidence can be allowed,
 and only by the caller's explicit ``allow_unqualified``.
 
-Stdlib only: the bridge's ``assemble_tree.sbatch`` imports this module from the checkout, and
+Stdlib only: the cluster's ``assemble_tree.sbatch`` imports this module from the checkout, and
 ``bbsim.config`` validates its ``[acceptance]`` table with ``validate_requirement_fields``, so this module must not
-import the config. ``bbsim.run_acceptance`` and ``bbsim.assemble`` import this module too; it never imports them, or
-the other checkers, at module level, only inside ``expected_tolerances`` and ``expected_rows``, since they import it.
+import the config. The checkers import this module too; it never imports them at module level, only inside
+``expected_tolerances`` and ``expected_rows``, since they import it. The array_run checker lives outside this package
+with the rest of the job array (OR-059): it calls ``register_array_run`` when it is imported, and an array_run report
+judged before that is refused.
 """
 from __future__ import annotations
 
@@ -68,9 +70,9 @@ REPORT_NAMES = {"reexport_check": "reexport_check.json", "grid_acceptance": "gri
                 "array_run": "array_run.json"}
 FIELDS = ("kind", "reference_job", "t_rel_tol")
 CHECKERS = {"reexport_check": "bbsim.reexport_check", "grid_acceptance": "bbsim.grid_acceptance",
-            "array_run": "bbsim.run_acceptance"}
+            "array_run": "the array_run checker"}   # array_run's name is set by register_array_run (OR-059)
 REFERENCED = ("reexport_check", "grid_acceptance")   # the kinds judged against a reference job
-BINDING_VERSION = "bbsim-acceptance-binding/1"   # the bridge's assemble_tree.sbatch expects exactly this
+BINDING_VERSION = "bbsim-acceptance-binding/1"   # the cluster's assemble_tree.sbatch expects exactly this
 CHUNK = 1 << 20                                  # files read only for their hash are streamed in 1 MiB chunks
 EPHI_FILES = ("waveguide.csv", "far_field.csv", "manifest.json")
 # An array plan's policy and the polarizations its config exports (HF-057): production solves and exports both, the
@@ -383,10 +385,28 @@ def _array_policy(kind: str, policy: str | None) -> None:
         raise GateError(f"acceptance kind {kind!r} has no report to judge")
 
 
+_ARRAY_RUN: dict[str, Callable] = {}
+
+
+def register_array_run(checker: str, tolerances: Callable[[str], dict[str, object]],
+                       required_rows: Callable[[str], dict[str, str]]) -> None:
+    """Install the array_run checker (OR-059): its module name, as reports and messages name it, and its policy's
+    tolerances and rows. The job array's checker calls this when it is imported; a second call replaces the first."""
+    CHECKERS["array_run"] = checker
+    _ARRAY_RUN.update(tolerances=tolerances, required_rows=required_rows)
+
+
+def _array_run(what: str) -> Callable:
+    if what not in _ARRAY_RUN:
+        raise GateError("an array_run report is judged by the job array's checker, which is not loaded "
+                        "(register_array_run was never called)")
+    return _ARRAY_RUN[what]
+
+
 def expected_tolerances(kind: str, t_rel_tol: float | None, policy: str | None = None) -> dict[str, object]:
     """The tolerances a ``kind`` report must have used: the checker's defaults, with the job's recorded t_rel_tol for
     grid acceptance (whose tolerances include the pointwise comparison's policy), and the plan's policy for an array
-    run (``bbsim.run_acceptance``'s versioned policy). An unknown kind raises ``GateError``."""
+    run (the registered array_run checker's versioned policy). An unknown kind raises ``GateError``."""
     _array_policy(kind, policy)
     if kind == "reexport_check":
         from bbsim import reexport_check
@@ -396,8 +416,7 @@ def expected_tolerances(kind: str, t_rel_tol: float | None, policy: str | None =
         return grid_acceptance.tolerances(grid_acceptance.T_REL_TOL if t_rel_tol is None else t_rel_tol)
     if t_rel_tol is not None:
         raise GateError(f"t_rel_tol applies to grid_acceptance only, not to array_run (got {t_rel_tol!r})")
-    from bbsim import run_acceptance
-    return run_acceptance.tolerances(policy)
+    return _array_run("tolerances")(policy)
 
 
 def expected_rows(kind: str, policy: str | None = None) -> dict[str, str]:
@@ -410,8 +429,7 @@ def expected_rows(kind: str, policy: str | None = None) -> dict[str, str]:
     if kind == "grid_acceptance":
         from bbsim import grid_acceptance
         return grid_acceptance.required_rows()
-    from bbsim import run_acceptance
-    return run_acceptance.required_rows(policy)
+    return _array_run("required_rows")(policy)
 
 
 def _read_object(inputs: InputCapture, path: Path) -> dict:
@@ -624,7 +642,7 @@ def report_problems(report: object, kind: str, job: Path, requirement: Requireme
     return problems
 
 
-# --- OR-027, CDX-025: the convergence gate, shared by assemble_tree.sbatch and bbsim.assemble -------------------------
+# --- OR-027, CDX-025: the convergence gate, shared by assemble_tree.sbatch and the array assembler -------------------------
 
 def _real(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -721,7 +739,7 @@ def convergence_problems(manifest: Mapping, allow_unqualified: bool = False,
     consistent with those and with its reasons, and an aggregate ``solver.qualified`` equal to all of them. Those
     problems always stand. A run that is consistently unqualified for an ordinary reason (a missed target, or AEDT's
     own ``Converged : No``) gives ``UNQUALIFIED``, the one problem ``allow_unqualified`` removes. Standard library only:
-    the bridge's ``assemble_tree.sbatch`` calls it with its strict default. ``expected_polarizations`` other than a
+    the cluster's ``assemble_tree.sbatch`` calls it with its strict default. ``expected_polarizations`` other than a
     nonempty subset of (0, 1) raises ``GateError``."""
     pols = tuple(expected_polarizations)
     if not pols or len(set(pols)) != len(pols) or any(type(e) is not int or e not in (0, 1) for e in pols):

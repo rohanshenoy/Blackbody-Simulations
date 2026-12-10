@@ -25,7 +25,7 @@ One job builds the bore and solves its ports, in its own directory ``<root>/<dat
    reason stays in the record.
 7. AEDT's temp directory is restored, ``modes.csv`` is written and self-checked (``bbsim.modes``), and
    ``modes_manifest.json`` records the run. Its top-level ``acceptance`` block, {bore_um: the bore's diameter in um,
-   rho_ohm_m: 1/sigma, null for a pec wall}, is what the bridge script hands to the acceptance check.
+   rho_ohm_m: 1/sigma, null for a pec wall}, is what the cluster's Slurm script hands to the acceptance check.
 
 Exit codes: 0, every self-check row of fail severity passed; 1, a self-check failed (the CSV is written), or a read, a
 write or the self-check itself failed after a finished solve (the solved project, AEDT's messages and a manifest whose
@@ -35,10 +35,16 @@ the spec's bore, the solve left a setup without its solution, or the project cou
 the solve (save_project returned False or raised; CDX-046), since the solution may then not be on disk (the project
 and a manifest are kept).
 
-Once the run log is open and ``effective_config.json`` written, every run writes the manifest however it ends,
-SIGTERM aside, with a null sha256 for a project it cannot read; a failure to open the log or write that file stops
-the run before, with a traceback on stderr and exit 1. SIGTERM raises ``SystemExit(143)`` as in ``run_frequency``, and
-its cleanup runs on the way out. The last line on stdout is ``== modes: PASS`` or ``== modes: FAIL <what>``.
+Once the run log is open and ``effective_config.json`` written, every run writes the manifest however it ends, a
+stop included, with a null sha256 for a project it cannot read; a failure to open the log or write that file stops
+the run before, with a traceback on stderr and exit 1. TERM and USR1 go through ``bbsim.stop`` as in ``run_frequency``
+(HF-059): the stages are marked (``build``, the session's ``launch``, ``setup``, ``solve``, ``extraction``), and a stop
+raises ``SystemExit(143)`` or ``SystemExit(138)`` with no AEDT call on its way out. The manifest's failure is then
+{stage: "signal", exit_code: 143 | 138, error: "stopped by <signal> in stage <stage>; lease <id> <outcome>"}, and
+whenever a stop is recorded the manifest carries a top-level ``stop``, the fields of ``run_frequency``'s
+``stopped.json``; the run exits with the stop's code. A stop that came only in a session's way out (``way out after
+build``) is raised when the next session refuses to start; in the way out of the run's own session it leaves the run's
+own ending. The last line on stdout is ``== modes: PASS`` or ``== modes: FAIL <what>``.
 """
 from __future__ import annotations
 
@@ -55,7 +61,7 @@ from pathlib import Path
 from typing import Any
 
 from bbsim import aedt_temp as tempdir
-from bbsim import licence_guard
+from bbsim import licence_guard, stop
 from bbsim.build_project import TOL_MM, build, verify_build
 from bbsim.config import FaceSelector
 from bbsim.geometry import GeometryError, select_face_on_bounding_plane
@@ -69,9 +75,9 @@ from bbsim.modes_config import ModesConfig, load_modes_config
 from bbsim.modes_setup import (assign_mesh, assign_ports, assign_wall, export_touchstone_with_gamma,
                                insert_ports_only_setup, read_gamma, set_driven_modal, solution_of)
 from bbsim.paths import JobDirs, create_modes_job_dirs, default_job_id
-from bbsim.run_frequency import (_environment_log_line, _guard_log_line, _handle_sigterm, _log_system_exit,
-                                 _require_vacuum, _setup_logging, allocation_warning, check_guard_before_job,
-                                 open_session)
+from bbsim.run_frequency import (_environment_log_line, _guard_log_line, _log_system_exit, _require_vacuum,
+                                 _setup_logging, _stage_text, allocation_warning, check_guard_before_job, open_session,
+                                 stop_record)
 from bbsim.session import DEFAULT_LAUNCH_TIMEOUT_S, aedt_versions
 
 log = logging.getLogger("bbsim.run_modes")
@@ -85,7 +91,8 @@ _NAMED = 8
 
 
 class _Stopped(Exception):
-    """The run stopped at ``stage`` with exit ``code`` (1 after a finished solve, 3 before it)."""
+    """The run stopped at ``stage`` with exit ``code`` (1 after a finished solve, 3 before it; stage ``signal`` with
+    the stop's 143 or 138, HF-059)."""
 
     def __init__(self, code: int, stage: str, error: str) -> None:
         super().__init__(error)
@@ -130,8 +137,8 @@ def bore_diameter_um(cfg: ModesConfig) -> float:
 
 
 def acceptance_block(cfg: ModesConfig) -> dict[str, float | None]:
-    """The manifest's ``acceptance`` block, which the bridge script reads: the bore's diameter in um and the wall's
-    resistivity 1/sigma in ohm m (None for a pec wall)."""
+    """The manifest's ``acceptance`` block, which the cluster's Slurm script reads: the bore's diameter in um and the
+    wall's resistivity 1/sigma in ohm m (None for a pec wall)."""
     rho = None if cfg.wall.kind == "pec" else 1.0 / float(cfg.wall.conductivity_s_per_m)
     return {"bore_um": bore_diameter_um(cfg), "rho_ohm_m": rho}
 
@@ -288,6 +295,7 @@ def _build(cfg: ModesConfig, project: Path, record: dict) -> None:
 
 
 def _setup(cfg: ModesConfig, hfss: Any, record: dict) -> None:
+    stop.mark_stage("setup")
     t = time.perf_counter()
     record["versions"] = aedt_versions(hfss)
     log.info("versions: %s", record["versions"])
@@ -325,19 +333,18 @@ def _setup(cfg: ModesConfig, hfss: Any, record: dict) -> None:
 def _solve(cfg: ModesConfig, hfss: Any, dirs: JobDirs, record: dict) -> None:
     log.info("solving %d ports-only setups with %d cores", len(record["setups"]), cfg.solver.cores)
     t = time.perf_counter()
-    solved = solve(hfss, cfg.solver.cores)
+    stop.mark_stage("solve")
+    solve(hfss, cfg.solver.cores)
     record["timings"]["solve_s"] = time.perf_counter() - t
     log.info("solve finished in %.1f s", record["timings"]["solve_s"])
     _keep_messages(hfss, dirs, record)
-    if not solved:
-        raise RuntimeError("hfss.analyze returned False")
     # AEDT writes the solution into the project's results folder only when the project is saved, so it is saved before
     # the lookup: a lookup that fails below still leaves the solve's results in the job, to be opened in AEDT. Saving a
     # project with no solution is harmless. A failed save is exit 3, since the solution may then not be on disk: PyAEDT
     # reports it as a returned False, which save_project raises on as on an exception, before any lookup or read
     # (CDX-046).
     save_project(hfss, "the solve")
-    # analyze() returning True proves nothing (HPC step 4, baseline1: a licence checkout failure solved nothing): every
+    # A finished solve proves nothing (HPC step 4, baseline1: a licence checkout failure solved nothing): every
     # setup must hold its one solution, found by the lookup the reads use, or the session failed (exit 3).
     missing = []
     for entry in record["setups"]:
@@ -354,6 +361,7 @@ def _solve(cfg: ModesConfig, hfss: Any, dirs: JobDirs, record: dict) -> None:
 
 
 def _read(cfg: ModesConfig, hfss: Any, dirs: JobDirs, record: dict) -> list[GammaRow]:
+    stop.mark_stage("extraction")
     t = time.perf_counter()
     rows: list[GammaRow] = []
     names = record["ports"]["names"]
@@ -382,7 +390,7 @@ def _build_and_solve(cfg: ModesConfig, dirs: JobDirs, project: Path, temp: tempd
     stage = "session"
     try:
         with open_session(project, cfg.design, cfg.spec.project.aedt_version, dirs, temp,
-                          launch_timeout_s) as session:
+                          launch_timeout_s, cores=cfg.solver.cores) as session:
             record["launches"] += 1
             record["aedt"], record["aedt_temp"] = session.aedt, session.aedt_temp   # restore completes the latter
             try:
@@ -443,12 +451,24 @@ def _project_sha256(project: Path) -> str | None:
         return None
 
 
+def _signal_failure(code: int) -> _Stopped:
+    """The manifest's failure for a run a stop ended (HF-059): stage ``signal``, the stop's exit code, and which signal,
+    in which stage, and the launch lease the stop settled with its outcome (``lease none`` when no lease was held)."""
+    current = stop.current()
+    report = current.report or {}
+    lease = " ".join(str(v) for v in (report.get("lease"), report.get("outcome")) if v) or "none"
+    return _Stopped(code, "signal", f"stopped by {current.signal} in stage {_stage_text(current)}; lease {lease}")
+
+
 def _write_manifest(cfg: ModesConfig, inputs: Mapping[str, Any], dirs: JobDirs, job_id: str, project: Path,
                     record: dict, checks: Sequence[CheckRow], failure: _Stopped | None, code: int,
                     launch_timeout_s: float, environment: EnvironmentState, guard: Mapping[str, Any]) -> bool:
     """Build and write ``modes_manifest.json``; False, logged, if either fails (the caller keeps the exit code the run
-    earned, or makes a pass a failure)."""
+    earned, or makes a pass a failure). Under a recorded stop it carries ``stop``, ``run_frequency.stop_record``'s
+    fields (HF-059)."""
     try:
+        current = stop.current()
+        extra = {} if current is None else {"stop": stop_record(current, record["aedt_temp"], code)}
         build_record = (record["build"] or {}).get("record") or {}
         manifest = build_manifest(
             environment=environment,
@@ -471,6 +491,7 @@ def _write_manifest(cfg: ModesConfig, inputs: Mapping[str, Any], dirs: JobDirs, 
             exit_code=code,
             failure=None if failure is None else {"stage": failure.stage, "exit_code": failure.code,
                                                   "error": failure.error},
+            **extra,
         )
         write_json(dirs.root / MANIFEST_NAME, manifest)
     except Exception:  # noqa: BLE001 - a run without its manifest cannot pass
@@ -482,7 +503,8 @@ def _write_manifest(cfg: ModesConfig, inputs: Mapping[str, Any], dirs: JobDirs, 
 def run_job(cfg: ModesConfig, inputs: Mapping[str, Any], dirs: JobDirs, job_id: str, *, temp: tempdir.TempSettings,
             launch_timeout_s: float, environment: EnvironmentState, guard: Mapping[str, Any]) -> int:
     """The job in its directory: both sessions, the CSV and its self-checks, the manifest (written however the run
-    ends, SIGTERM aside), and the last line. Returns the exit code."""
+    ends, a stop included), and the last line. Returns the exit code; ``SystemExit`` with it when a stop ended the run
+    (HF-059)."""
     t_start = time.perf_counter()
     project = dirs.project / f"{cfg.dataset_id}.aedt"
     record: dict[str, Any] = {
@@ -493,21 +515,32 @@ def run_job(cfg: ModesConfig, inputs: Mapping[str, Any], dirs: JobDirs, job_id: 
     failure: _Stopped | None = None
     checks: list[CheckRow] = []
     try:
-        rows = _build_and_solve(cfg, dirs, project, temp, launch_timeout_s, record)
-    except _Stopped as stop:
-        failure = stop
-    else:
-        stage = "write"
         try:
-            _write(cfg, dirs, rows, record, environment)
-            stage = "check"
-            checks = _check(cfg, rows, record)
-        except Exception as exc:  # noqa: BLE001 - the solve is kept; exit 1
-            log.exception("%s %s failed", "writing" if stage == "write" else "self-checking", CSV_NAME)
-            log.error(solved_project_kept_message(project))
-            failure = _Stopped(1, stage, _text(exc))
+            rows = _build_and_solve(cfg, dirs, project, temp, launch_timeout_s, record)
+        except _Stopped as stopped:
+            failure = stopped
+        else:
+            stage = "write"
+            try:
+                _write(cfg, dirs, rows, record, environment)
+                stage = "check"
+                checks = _check(cfg, rows, record)
+            except Exception as exc:  # noqa: BLE001 - the solve is kept; exit 1
+                log.exception("%s %s failed", "writing" if stage == "write" else "self-checking", CSV_NAME)
+                log.error(solved_project_kept_message(project))
+                failure = _Stopped(1, stage, _text(exc))
+    except SystemExit as exc:
+        if stop.current() is None:
+            raise
+        _log_system_exit("modes job", exc)
+        failure, checks = _signal_failure(stop.ending_code(exc.code)), []
+    # From here a first signal is recorded, never raised, so the manifest and the last line are always written.
+    stop.begin_way_out()
     failed_rows = [c.name for c in checks if c.severity == "fail" and not c.passed]
     code = failure.code if failure is not None else (1 if failed_rows else 0)
+    if stop.ending_code(code) != code:      # a stop raised, then swallowed on its way up, still ends the run (HF-059)
+        failure = _signal_failure(stop.ending_code(code))
+        code = failure.code
     record["timings"]["wall_s"] = time.perf_counter() - t_start
     if _write_manifest(cfg, inputs, dirs, job_id, project, record, checks, failure, code, launch_timeout_s,
                        environment, guard):
@@ -521,15 +554,19 @@ def run_job(cfg: ModesConfig, inputs: Mapping[str, Any], dirs: JobDirs, job_id: 
     else:
         line = "== modes: FAIL " + (", ".join(failed_rows) or f"the manifest ({MANIFEST_NAME}) was not written")
     (log.info if code == 0 else log.error)("%s", line)
-    print(line)
+    print(line, flush=True)
+    if failure is not None and failure.stage == "signal":
+        raise SystemExit(code)
     return code
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """The CLI (see the module docstring). For the length of the run SIGTERM raises ``SystemExit(143)``, and the run's
-    log handlers are removed and closed on the way out, so ``main`` can run twice in one process (HF-057)."""
+    """The CLI (see the module docstring). For the length of the run TERM and USR1 go through ``bbsim.stop`` (HF-059),
+    a recorded stop reset first; the run's log handlers are removed and closed on the way out, so ``main`` can run twice
+    in one process (HF-057)."""
+    stop.reset()
     with ExitStack() as cleanup:
-        cleanup.callback(_handle_sigterm())
+        cleanup.callback(stop.install())
         try:
             args = parse_args(argv)
         except SystemExit as exc:   # argparse: --help (0) or a refused argument (2), before anything started
@@ -570,7 +607,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return run_job(cfg, inputs, dirs, job_id, temp=args.temp_settings, launch_timeout_s=args.launch_timeout_s,
                            environment=environment, guard=guard)
         except SystemExit as exc:
-            _log_system_exit("modes job", exc)
+            if stop.current() is None:      # a stop's is logged and recorded in the manifest by run_job (HF-059)
+                _log_system_exit("modes job", exc)
             raise
         except Exception:  # noqa: BLE001 - report and exit non-zero; the sessions are already released
             log.exception("modes job failed")

@@ -17,6 +17,24 @@ directory's inode, its ctime and the owner's nonce, so a lock written or replace
 owner, logs the assertion and the observation, and only then moves the lock to ``<root>/lock-evidence/`` with a
 ``recovery.json``. It never touches a reservation or a lease. Normal release removes only its own lock instance.
 
+A run's stop (HF-059) has a deadline (``bbsim.stop.deadline``, passed to ``Guard`` and ``launch_lease_from_env`` as a
+plain callable; this module never imports ``bbsim.stop``). It is read again at every lock attempt: no locked section
+starts within ``LOCK_MARGIN_S`` of it (``LockWindowClosed``), and no lock wait or launch lease's settle goes past
+deadline − ``LOCK_MARGIN_S``. A settle cut that way neither releases nor retains its lease, which stays held.
+
+The stop itself (``stop_lease_scope``, HF-059) makes no AEDT call and starts no subprocess. It signals the lease's kill
+set (``ProcScopeObserver.kill_set``: its recorded processes alive and, since the launch, the members of a batch step's
+own task cgroup or elsewhere the launcher's descendants) through a pidfd verified against each process's start, TERM
+then KILL, polls the scope root empty without the lock on the live deadline, and releases only through
+``release_lease``, its one locked section. A settle that a stop's deadline reaches hands over to it. Otherwise the
+lease stays held as it is, never retained (HF-058(2)).
+
+The lock's handoffs and the launch lease's hold TERM and USR1 (``_signals_blocked``: this thread's mask and, in the
+main thread, a recorder in place of their handlers). The hold runs from the durable step (the lock directory made,
+the lease written) to the ``try`` whose ``finally`` releases or settles it, and across the lock's release. A signal in
+between is therefore taken where it is cleaned up (CDX-049, CDX-052). Every wait for the lock runs unblocked, with
+nothing held.
+
 Reservations: ``<root>/reservations/<id>.json`` {id, kind, slots, cap, state, job_id, context, created_utc, events,
 sbatch_argv, throttle_target}, state ``pending`` (sbatch in flight, or a direct session's slot), ``bound`` (to a Slurm
 job id; an array's parent id), ``uncertain`` (sbatch's answer was ambiguous) or ``released``. Every record is written
@@ -93,11 +111,12 @@ working directory, cluster short options or separate heterogeneous-job component
 resolved root) and ``RESERVATION_ENV``. An inherited or explicit ``GUARD_ENV`` or a plan's ``guard_dir`` that resolves
 to another directory refuses before anything is reserved, so a second guard cannot bypass the cap.
 
-Path mode (the CLI's ``submit``, and ``Guard.submit`` without stdin; OR-044, HF-058(3)): one script, one of
-``PATH_MODE_SCRIPTS``, whose real path lies in the bridge clone's ``scripts/hpc/hfss/``, tracked there and byte-equal
-to its ``HEAD`` blob, then literal script arguments. The bridge clone is only the sibling ``../bbridge`` of the checkout
-this module runs from: no caller can name another repository, whose own committed edits would pass every check. Its
-kind and slots follow the script.
+Path mode (``Guard.submit`` without stdin; OR-044, HF-058(3)): the caller hands in ``script``, a ``VerifiedScript``
+it has checked (its resolved path, its bytes, the kind and slots it goes as, and the facts recorded as
+``path_script``). The guard refuses a submission without stdin that has none, a script argument that does not resolve
+to the verified path, a file whose bytes changed since the check, and a kind or slots other than the script's; then
+it submits the resolved path. Which scripts may go by path, and from where, is the caller's rule: this module has no
+path-mode command of its own.
 
 The two-node lock test (``lock-test-worker``, ``lock-test-check``): each worker refuses unless this checkout is clean
 and at the recorded commit, waits at a barrier until the expected number of distinct hosts has announced itself, then
@@ -120,11 +139,13 @@ import math
 import os
 import re
 import secrets
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -138,7 +159,6 @@ GUARD_ENV = "BBSIM_LICENCE_GUARD"
 RESERVATION_ENV = "BBSIM_GUARD_RESERVATION"
 DEFAULT_ROOT = Path("/resnick/groups/golwala/rshenoy/bbsim/licence-guard")
 HFSS_CHECKOUT = Path(__file__).resolve().parents[1]
-BRIDGE_SCRIPTS_DIR = Path("scripts/hpc/hfss")
 
 LOCK_POLL_S = 0.2
 SCHEDULER_TIMEOUT_S = 30.0
@@ -149,6 +169,9 @@ SCHEDULER_TIMEOUT_S = 30.0
 # a lease that times out ends a task whose queue time is spent, or leaves its lease held (HF-057, OR-045).
 LOCK_TIMEOUT_S = 60.0
 IN_JOB_LOCK_TIMEOUT_S = 600.0
+# A run's stop (HF-059) has a deadline a few seconds short of Slurm's SIGKILL. No locked section starts within
+# LOCK_MARGIN_S of it, so a SIGKILL cannot land while this process holds the lock; equal to bbsim.stop's.
+LOCK_MARGIN_S = 5.0
 
 KINDS = ("array", "single", "reexport", "monitor", "assembly")
 ZERO_SLOT_KINDS = ("monitor", "assembly")
@@ -161,17 +184,6 @@ QUEUE_STATES = "PD,R,CG,S,CF,ST,RQ,SO"
 PENDING_QUEUE_STATES = frozenset({"PENDING"})             # every other listed state is an active task
 TERMINAL_STATES = frozenset({"BOOT_FAIL", "CANCELLED", "COMPLETED", "DEADLINE", "FAILED", "NODE_FAIL",
                              "OUT_OF_MEMORY", "PREEMPTED", "REVOKED", "TIMEOUT"})
-
-# Path mode: script name -> (kind, slots). The single-solve, modes and re-export wrappers, and I1's and I2b's
-# zero-slot scripts.
-PATH_MODE_SCRIPTS = {
-    "run_frequency.sbatch": ("single", 1),
-    "run_modes.sbatch": ("single", 1),          # the fibre bore's ports-only mode run (OR-053)
-    "reexport.sbatch": ("reexport", 1),
-    "probe_cluster.sbatch": ("monitor", 0),
-    "guard_lock_contention.sbatch": ("monitor", 0),
-    "scope_check.sbatch": ("monitor", 0),
-}
 
 USER_VALUE_OPTIONS = ("--nodelist", "--constraint", "--exclude", "--begin", "--account", "--partition",
                       "--cpus-per-task", "--mem", "--time", "--qos", "--nodes", "--ntasks", "--ntasks-per-node")
@@ -222,6 +234,9 @@ _LEASE_ID = re.compile(r"l[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}")
 # Launch leases (HF-058(2)): the in-job wait for an owned AEDT scope to stop after release_desktop, and its poll.
 CLEANUP_WAIT_S = 120.0
 CLEANUP_POLL_S = 2.0
+# A run's stop of its launch scope (HF-059): KILL this long after TERM, to what is left; the scope polled this often.
+STOP_KILL_AFTER_S = 5.0
+STOP_POLL_S = 0.5
 LEASE_ACQUIRED, LEASE_LAUNCHING, LEASE_RETAINED = "acquired", "launching", "retained"
 LEASE_STATES = (LEASE_ACQUIRED, LEASE_LAUNCHING, LEASE_RETAINED, LEASE_RELEASED)
 EXITED_STATES = frozenset({"Z", "X"})          # exited, not yet reaped: holds no licence
@@ -256,6 +271,11 @@ class GuardError(RuntimeError):
 
 class GuardRefused(GuardError):
     """Refused before anything was reserved or submitted (exit 2)."""
+
+
+class LockWindowClosed(GuardError):
+    """A stop's deadline is under ``LOCK_MARGIN_S`` away, so the guard lock is not taken and no locked section starts
+    (HF-059): nothing was recorded, released or retained by the call that raised it."""
 
 
 class LeaseRefused(GuardRefused):
@@ -854,72 +874,32 @@ def script_directive_problems(script: bytes) -> list[str]:
 
 # --- path mode ------------------------------------------------------------------------------------------------
 
-@dataclass(frozen=True)
-class PathScript:
-    """A path-mode script the guard verified in the bridge clone."""
+class VerifiedScript(Protocol):
+    """A script its caller verified for a submission by path: the guard submits ``path`` and records ``facts()``."""
 
     path: Path
     name: str
-    rel: str
     kind: str
     slots: int
-    sha256: str
-    bridge_repo: Path
-    bridge_commit: str
-    data: bytes = field(repr=False, default=b"")
+    data: bytes
 
-    def facts(self) -> dict:
-        return {"path": str(self.path), "rel": self.rel, "sha256": self.sha256, "bridge_repo": str(self.bridge_repo),
-                "bridge_commit": self.bridge_commit}
+    def facts(self) -> dict: ...
 
 
-def default_bridge_repo() -> Path:
-    """The bridge clone beside this checkout, ``../bbridge`` (OR-044): the only one path mode takes.
-
-    No caller can name another: a repository passed in would carry its own committed scripts past every check.
-    """
-    return HFSS_CHECKOUT.parent / "bbridge"
-
-
-def check_path_mode_script(script: str | os.PathLike) -> PathScript:
-    """The script, if its real path is a listed script of the bridge clone's folder, tracked and equal to HEAD."""
-    bridge = default_bridge_repo()
+def _check_verified_script(script: VerifiedScript, argument: str) -> None:
+    """The script argument resolves to the verified path, and the file there still holds the verified bytes."""
     try:
-        bridge_real = bridge.resolve(strict=True)
+        real = Path(argument).resolve(strict=True)
     except (OSError, RuntimeError) as exc:
-        raise GuardRefused(f"the bridge clone {bridge} cannot be reached: {exc}") from exc
-    folder = bridge_real / BRIDGE_SCRIPTS_DIR
+        raise GuardRefused(f"script {argument} does not exist: {exc}") from exc
+    if real != Path(script.path):
+        raise GuardRefused(f"script {argument} resolves to {real}, not to the verified {script.path}")
     try:
-        real = Path(script).resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        raise GuardRefused(f"script {script} does not exist: {exc}") from exc
-    if real.parent != folder:
-        raise GuardRefused(f"script {script} resolves to {real}, outside the bridge clone's {folder}")
-    if real.name not in PATH_MODE_SCRIPTS:
-        raise GuardRefused(f"script {real.name} is not one of {', '.join(PATH_MODE_SCRIPTS)}, the scripts the guard "
-                           "submits by path")
-    if not real.is_file():
-        raise GuardRefused(f"script {real} is not a file")
-    top = _git(bridge_real, "rev-parse", "--show-toplevel")
-    if top.returncode != 0 or Path(top.stdout.decode().strip()).resolve() != bridge_real:
-        raise GuardRefused(f"{bridge_real} is not the root of a git repository, so it cannot be the bridge clone")
-    rel = real.relative_to(bridge_real).as_posix()
-    if _git(bridge_real, "ls-files", "--error-unmatch", "--", rel).returncode != 0:
-        raise GuardRefused(f"script {rel} is not tracked in the bridge clone {bridge_real}")
-    blob = _git(bridge_real, "cat-file", "blob", f"HEAD:{rel}")
-    if blob.returncode != 0:
-        raise GuardRefused(f"script {rel} has no blob at the bridge clone's HEAD: "
-                           f"{blob.stderr.decode(errors='replace').strip()}")
-    data = real.read_bytes()
-    if data != blob.stdout:
-        raise GuardRefused(f"script {rel} differs from its HEAD blob in the bridge clone; commit or restore it")
-    head = _git(bridge_real, "rev-parse", "HEAD")
-    if head.returncode != 0:
-        raise GuardRefused(f"the bridge clone {bridge_real} has no HEAD commit")
-    kind, slots = PATH_MODE_SCRIPTS[real.name]
-    return PathScript(path=real, name=real.name, rel=rel, kind=kind, slots=slots,
-                      sha256=hashlib.sha256(data).hexdigest(), bridge_repo=bridge_real,
-                      bridge_commit=head.stdout.decode().strip(), data=data)
+        data = real.read_bytes()
+    except OSError as exc:
+        raise GuardRefused(f"script {real} cannot be read: {exc}") from exc
+    if data != bytes(script.data):
+        raise GuardRefused(f"script {real} changed since it was verified")
 
 
 # --- the launch scope on this host: /proc and the cgroup filesystem -------------------------------------------
@@ -989,6 +969,19 @@ class ProcScopeObserver:
 
     def process(self, pid: int) -> dict | None:
         return self.stat(pid)
+
+    def environ_value(self, pid: int, name: str) -> str | None:
+        """``name``'s value in ``<proc>/<pid>/environ``, the environment the process started with (HF-060). None when
+        the file cannot be read (no such process, another user's) or does not hold ``name``."""
+        try:
+            data = (self.proc_root / str(pid) / "environ").read_bytes()
+        except OSError:
+            return None
+        key = name.encode() + b"="
+        for entry in data.split(b"\0"):
+            if entry.startswith(key):
+                return entry[len(key):].decode(errors="replace")
+        return None
 
     def _pids(self) -> list[int]:
         return sorted(int(name) for name in os.listdir(self.proc_root) if name.isdigit())
@@ -1192,6 +1185,78 @@ class ProcScopeObserver:
         result["complete"] = True
         return result
 
+    def kill_set(self, scope: Mapping[str, Any], processes: Sequence[Mapping[str, Any]]) -> list[dict]:
+        """What a run's stop signals (HF-059), read without the lock: {pid, start, comm, why}, each process once.
+
+        First each recorded process alive with its recorded start (``why`` ``recorded <role>``). Then, of the processes
+        started at or after ``begin_ticks``:
+        - when the launcher's recorded cgroup is a Slurm batch step's task cgroup (``job_<SLURM_JOB_ID>/step_batch/
+          .../task_<n>``), every process of it (``launcher_cgroup``): that cgroup holds the batch script's tree alone,
+          so it also catches a child already reparented away from the launcher;
+        - anywhere else (a login session's scope, an interactive or extern step, no Slurm), only the launcher's live
+          descendants (``launcher_descendant``): such a cgroup is shared with the user's shell, tmux and other runs,
+          whose processes, orphans reparented to init among them, are never ours to signal.
+        The choice reads the cgroup path recorded at launch, not the cgroup now, so it is fixed when the scope is
+        recorded and a stop can never widen it. The launcher, its recorded ancestors and exited processes are left out.
+        In a batch step slurmstepd and the extern step, where an adopted ssh login lands, are outside the launcher's
+        cgroup, so they are never signalled, though the scope root, which cleanup must find empty, holds them. On
+        another host or boot the set is empty. A process or cgroup that cannot be read is left out; ``scope`` then
+        fails closed (HF-058(2))."""
+        if scope.get("host") != self.host() or scope.get("boot_id") != self.boot_id():
+            return []
+        launcher = scope.get("launcher") if isinstance(scope.get("launcher"), Mapping) else {}
+        own = {(a.get("pid"), a.get("start")) for a in scope.get("ancestors") or [] if isinstance(a, Mapping)}
+        found: list[dict] = []
+        taken: set[tuple[int, str]] = set()
+
+        def take(st: dict, why: str) -> None:
+            key = (st["pid"], st["start"])
+            if st["pid"] == launcher.get("pid") or key in own or key in taken or st["state"] in EXITED_STATES:
+                return
+            taken.add(key)
+            found.append({"pid": st["pid"], "start": st["start"], "comm": st["comm"], "why": why})
+
+        for p in processes:
+            pid, start = p.get("pid"), p.get("start")
+            if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or not start:
+                continue
+            try:
+                st = self.stat(pid)
+            except OSError:
+                continue
+            if st is not None and st["start"] == start:
+                take(st, f"recorded {p.get('role') or 'process'}")
+        cg = scope.get("cgroup") if isinstance(scope.get("cgroup"), Mapping) else {}
+        begin = scope.get("begin_ticks")
+        if isinstance(begin, bool) or not isinstance(begin, int):
+            return found
+        if _batch_task_cgroup(cg.get("path"), scope.get("slurm_job_id")) and cg.get("readable") and cg.get("dir"):
+            why = "launcher_cgroup"
+            try:
+                pids = sorted(self._listing(Path(cg["dir"])))
+            except OSError as exc:
+                log.warning("stop: the launcher's cgroup %s cannot be read (%s); only recorded processes are signalled",
+                            cg["dir"], exc)
+                return found
+        else:
+            why = "launcher_descendant"
+            pid = launcher.get("pid")
+            try:
+                me = self.stat(pid) if isinstance(pid, int) and not isinstance(pid, bool) else None
+            except OSError:
+                me = None
+            if me is None or me["start"] != launcher.get("start"):
+                return found                    # not the recorded launcher: its tree is not this run's
+            pids = [d["pid"] for d in self.descendants(pid)]
+        for pid in pids:
+            try:
+                st = self.stat(pid)
+            except OSError:
+                continue
+            if st is not None and st["starttime"] >= begin:
+                take(st, why)
+        return found
+
     def job_processes(self, job_id: str) -> dict:
         """Every process on this host whose ``/proc/<pid>/cgroup`` has the path component ``job_<job_id>``."""
         token = f"job_{job_id}"
@@ -1261,6 +1326,19 @@ def _job_cgroup_dir(path: str, directory: Path, job_id: str) -> Path | None:
     for _ in range(len(parts) - parts.index(token) - 1):
         job_dir = job_dir.parent
     return job_dir if job_dir.name == token else None
+
+
+def _batch_task_cgroup(path: Any, job_id: Any) -> bool:
+    """Whether a recorded cgroup path is a task cgroup of job ``job_id``'s batch step: ``job_<id>``, then
+    ``step_batch``, and a last component ``task_<n>`` (cgroup v2's ``.../job_<id>/step_batch/user/task_0``)."""
+    if not isinstance(path, str) or not isinstance(job_id, str) or not _JOB_ID.fullmatch(job_id):
+        return False
+    parts = [part for part in path.split("/") if part]
+    token = f"job_{job_id}"
+    if token not in parts or not re.fullmatch(r"task_[0-9]+", parts[-1]):
+        return False
+    after = parts[parts.index(token) + 1:]
+    return bool(after) and after[0] == "step_batch"
 
 
 def default_scope_observer() -> ProcScopeObserver:
@@ -1382,11 +1460,272 @@ class _Reconciled:
     queued: int                             # our counted slots that may still start and hold no lease yet (OR-045)
 
 
+# The handoffs (CDX-049, CDX-052): TERM and USR1 held from the step that creates something durable (the lock
+# directory, a lease record) to the try whose finally removes or settles it.
+
+_STOP_SIGNALS = (signal.SIGTERM, signal.SIGUSR1)
+_REOPEN_TRIES = 8
+
+
+class _Handoffs(threading.local):
+    """This thread's open blocks: how deeply they nest, the mask and (main thread) the TERM and USR1 handlers the
+    outermost one found, the signals the recorder has taken since, in arrival order, each a ``_Held``, and ``start``,
+    the hold's start (``time.monotonic``, UTC), taken before the mask changed at the outermost block or again when a
+    wait's ``_signals_open`` closes it again: a signal kept pending in the kernel through the hold arrived after it
+    (HF-059)."""
+
+    def __init__(self) -> None:
+        self.depth = 0
+        self.mask: Any = None
+        self.handlers: dict[int, Any] = {}
+        self.recorded: list[int] = []
+        self.start: tuple[float, str] | None = None
+
+
+_handoffs = _Handoffs()
+
+
+class _Held(int):
+    """A signal the recorder took inside a block: its number (equal to it), and its arrival as dated, ``monotonic``
+    (``time.monotonic``), ``utc``, ``dated_by`` and ``seq``, so that the handler it is delivered to at the lift dates
+    it from its arrival, not from the lift: the time the hold adds counts against a stop's deadline, as it does against
+    Slurm's SIGKILL (HF-059). The recorder dates it through its handler's ``held_arrival`` attribute (``bbsim.stop``'s
+    dating pass over its arrival file, stamped by the kernel when another thread's C handler wrote the signal's byte);
+    a handler without one leaves the recorder's own time, when Python took it, and ``dated_by`` None."""
+
+    monotonic: float
+    utc: str
+    dated_by: str | None
+    seq: int | None
+
+    def __new__(cls, signum: int, monotonic: float, utc: str, dated_by: str | None = None,
+                seq: int | None = None) -> _Held:
+        held = super().__new__(cls, signum)
+        held.monotonic, held.utc, held.dated_by, held.seq = monotonic, utc, dated_by, seq
+        return held
+
+
+def _record_signal(signum: int, frame: Any) -> None:
+    """TERM's and USR1's handler inside a block (main thread only): the signal is kept for the outermost lift, dated by
+    the handler it will be delivered to, through its ``held_arrival`` attribute (HF-059), when it has one: a dating
+    that fails is the hold's start, an early bound. Else with when Python took it."""
+    held: _Held | None = None
+    dating = getattr(_handoffs.handlers.get(signum), "held_arrival", None)
+    if callable(dating):
+        try:
+            monotonic, utc, dated_by, seq = dating(signum)
+            held = _Held(signum, monotonic, utc, dated_by, seq)
+        except Exception:  # noqa: BLE001 - dated early instead: the hold's start
+            if _handoffs.start is not None:
+                held = _Held(signum, _handoffs.start[0], _handoffs.start[1], "hold start")
+    if held is None:
+        held = _Held(signum, time.monotonic(), _utc(time.time()))
+    _handoffs.recorded.append(held)
+
+
+def _tell_arrival(held: int) -> None:
+    """Before a recorded signal is delivered at the lift, tell the handler it goes to its arrival as dated, if that
+    handler takes it: a callable ``arrival`` attribute (``bbsim.stop``'s handler has one; this module never imports
+    it), called with the signal's number, its ``time.monotonic`` and its UTC, and its ``dated_by`` and ``seq`` when the
+    recorder had them. The stop takes the next byte of that number as this delivery's and keeps the told date; any other
+    handler dates it itself (HF-059)."""
+    arrival = getattr(signal.getsignal(int(held)), "arrival", None)
+    if callable(arrival) and isinstance(held, _Held):
+        if held.dated_by is None:
+            arrival(int(held), held.monotonic, held.utc)
+        else:
+            arrival(int(held), held.monotonic, held.utc, held.dated_by, held.seq)
+
+
+def _tell_pending(state: _Handoffs, signals: Iterable[int], told: set[int]) -> None:
+    """Read ``signal.sigpending()`` just before an unmask that delivers ``signals``: each stop signal pending there,
+    which the recorder never took, arrived after the hold's start, and its handler is told that date (``hold start``)
+    through its ``arrival`` attribute, once per signal number in one lift (HF-059). Main thread only: elsewhere no
+    handler runs on this thread's unmask. Read before a redelivery's ``pthread_kill``, never between it and the
+    unblock, so the redelivery's own pending signal is never read as the kernel's."""
+    if state.start is None or threading.current_thread() is not threading.main_thread():
+        return
+    pending = signal.sigpending()
+    for signum in signals:
+        if signum in pending and signum not in told:
+            arrival = getattr(signal.getsignal(signum), "arrival", None)
+            if callable(arrival):
+                arrival(signum, state.start[0], state.start[1], "hold start", None)
+            told.add(signum)                # only once told: a handler raising inside the tell leaves it to the retry
+
+
+def _close(state: _Handoffs) -> tuple[Any, dict[int, Any]]:
+    """Block TERM and USR1 in this thread and, in the main thread, put ``_record_signal`` in place of their handlers;
+    the mask and the handlers found. A handler set outside Python (``getsignal`` None) cannot be put back, so it is
+    left in place and the mask alone holds its signal. A failure puts back what was changed: CPython runs a pending
+    handler after ``pthread_sigmask`` has changed the mask, so the mask is read first and changed inside the ``try``."""
+    state.start = (time.monotonic(), _utc(time.time()))    # the hold's start, before the mask changes (HF-059)
+    found = signal.pthread_sigmask(signal.SIG_BLOCK, ())    # read only: a handler raising here has changed nothing
+    swapped: dict[int, Any] = {}
+    try:
+        signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+        if threading.current_thread() is threading.main_thread():
+            for signum in _STOP_SIGNALS:
+                previous = signal.getsignal(signum)
+                if previous is None:
+                    continue
+                signal.signal(signum, _record_signal)
+                swapped[signum] = previous
+    except BaseException:
+        _reopen(found, swapped, state)
+        raise
+    return found, swapped
+
+
+def _reopen(mask: Any, handlers: Mapping[int, Any], state: _Handoffs) -> BaseException | None:
+    """Undo ``_close``, in this order: put ``handlers`` back; tell each recorded signal's arrival to the handler it goes
+    to, all of them first, in arrival order (``_tell_arrival``); deliver each recorded signal to this thread, once and
+    in arrival order, each made pending while blocked and taken at its own unblock, so the handler put back runs here;
+    then set ``mask``, which takes any signal still pending. Before each redelivery's ``pthread_kill`` and before the
+    mask is set, a stop signal pending in the kernel is told as arrived at the hold's start (``_tell_pending``, HF-059).
+    Returns the first exception a handler raised (a stop's ``SystemExit``), for the caller to raise. A handler that
+    runs at any other point (a signal delivered to another thread meanwhile) is caught the same way and the steps
+    resume, so none is skipped."""
+    todo = list(handlers.items())
+    caught: BaseException | None = None
+    tries = _REOPEN_TRIES + len(todo) + len(state.recorded)
+    told: list[int] = []                    # the recorded signals told, by identity
+    pending_told: set[int] = set()          # the signal numbers told as pending in the kernel
+    for _ in range(tries):
+        try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+            while todo:
+                signum, handler = todo[0]
+                signal.signal(signum, handler)
+                del todo[0]
+            for held in list(state.recorded):
+                if not any(held is done for done in told):
+                    _tell_arrival(held)
+                    told.append(held)               # only once told: an interrupted tell is told again on the retry
+            while state.recorded:
+                signum = state.recorded[0]
+                _tell_pending(state, (int(signum),), pending_told)
+                signal.pthread_kill(threading.get_ident(), int(signum))    # pending: blocked in this thread
+                del state.recorded[0]
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, (signum,))   # taken here by the handler put back
+                signal.pthread_sigmask(signal.SIG_BLOCK, (signum,))
+            break
+        except BaseException as exc:            # noqa: BLE001 - a handler's exit; raised by the caller, after the mask
+            if caught is None:
+                caught = exc
+    else:
+        log.error("signal handoff: the TERM and USR1 handlers or recorded signals could not be put back after %d "
+                  "tries; %d recorded signal(s) not delivered", tries, len(state.recorded))
+    try:
+        for _ in range(_REOPEN_TRIES):
+            try:
+                _tell_pending(state, [s for s in _STOP_SIGNALS if s not in mask], pending_told)
+                break
+            except BaseException as exc:        # noqa: BLE001 - a handler's exit; the next try tells what is left
+                if caught is None:
+                    caught = exc
+    except BaseException as exc:                # noqa: BLE001 - a handler that ran between the tries
+        if caught is None:
+            caught = exc
+    try:                                        # the mask is set whatever a tell raised (HF-059)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+    except BaseException as exc:                # noqa: BLE001 - a pending signal's handler; the mask is set
+        if caught is None:
+            caught = exc
+    return caught
+
+
+class _SignalBlock:
+    """An open block of ``_signals_blocked``: ``lift`` (or the end of a ``with``) puts back what it found."""
+
+    def __init__(self) -> None:
+        state = _handoffs
+        self._lifted = False
+        self._outermost = not state.depth
+        if self._outermost:
+            state.mask, state.handlers = _close(state)
+            self._found = state.mask
+        else:
+            self._found = signal.pthread_sigmask(signal.SIG_BLOCK, _STOP_SIGNALS)
+        state.depth += 1
+
+    def lift(self) -> None:
+        """Put back what this block found, once; later calls do nothing. An inner block sets the mask it found and
+        delivers nothing. The outermost puts the handlers back, delivers each recorded signal to them in arrival
+        order, then unblocks: a signal that came during the block is taken here, and its handler's exception (a stop's
+        ``SystemExit``) is raised from here, so ``lift`` goes first inside the ``try`` that cleans up."""
+        if self._lifted:
+            return
+        self._lifted = True
+        state = _handoffs
+        state.depth -= 1
+        if not self._outermost:
+            signal.pthread_sigmask(signal.SIG_SETMASK, self._found)
+            return
+        handlers, state.mask, state.handlers = state.handlers, None, {}
+        caught = _reopen(self._found, handlers, state)
+        if caught is not None:
+            raise caught
+
+    def __enter__(self) -> _SignalBlock:
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.lift()
+
+
+def _signals_blocked() -> _SignalBlock:
+    """Hold TERM and USR1 from now until the returned block's ``lift`` (or the end of its ``with``): a handoff from a
+    durable step (the lock directory made, a lease written) to the ``try`` whose ``finally`` undoes or settles it, so
+    a signal in between is taken inside that ``try`` (CDX-049, CDX-052).
+
+    The block is ``signal.pthread_sigmask``, which holds a signal for this thread only: another thread that leaves TERM
+    unblocked can still be handed a process-directed one, and Python then runs the handler in the main thread. So in
+    the main thread the outermost block also puts a recorder in place of the TERM and USR1 handlers; its lift puts
+    them back, delivers each recorded signal once, in arrival order, then unblocks. Each keeps its arrival as dated:
+    the recorder's (stamped by the kernel when another thread took it), or the hold's start for one every thread
+    blocked, pending in the kernel until the lift (HF-059). SIG_DFL and SIG_IGN keep their meaning, since the recorded
+    signal is delivered under them. Blocks nest: an inner one sets back the mask it found and delivers nothing; only
+    the outermost delivers, and after any exit the mask and handlers are those found before it. Outside the main
+    thread ``signal.signal`` is not allowed and Python runs no handler, so there the mask alone holds the signal.
+    Blocks are lifted in the reverse order of their making."""
+    return _SignalBlock()
+
+
+@contextmanager
+def _signals_open() -> Iterator[None]:
+    """For a wait between lock attempts: the signal state found before this thread's outermost block (its mask and,
+    in the main thread, its handlers), each recorded signal delivered first, so a stop raises here, with nothing held
+    and before the wait begins. Afterwards, raised or not, the block is in force again. Outside a block, nothing
+    changes. Under the lease's handoff this is still before the lease is written: ``acquire_lease`` writes it inside its
+    one locked section, after the lock's wait (CDX-052, HF-059)."""
+    state = _handoffs
+    if not state.depth:
+        yield
+        return
+    caught = _reopen(state.mask, state.handlers, state)
+    try:
+        if caught is not None:
+            raise caught
+        yield
+    finally:
+        _close(state)
+
+
+def _no_deadline() -> None:
+    """The deadline of a guard outside a run's stop: none."""
+    return None
+
+
 class Guard:
     """The shared admission in ``root`` (resolved once), with its scheduler and this host's launch-scope observer."""
 
     def __init__(self, root: str | os.PathLike, scheduler: Scheduler, *, lock_timeout_s: float = LOCK_TIMEOUT_S,
-                 clock: Callable[[], float] = time.time, observer: Any = None, licences: LicenceServer | None = None):
+                 clock: Callable[[], float] = time.time, observer: Any = None, licences: LicenceServer | None = None,
+                 deadline: Callable[[], float | None] | None = None):
+        if deadline is not None and not callable(deadline):
+            raise GuardRefused(f"deadline must be a callable returning a time.monotonic() deadline or None, got "
+                               f"{deadline!r}")
         try:
             resolved = Path(root).resolve(strict=True)
         except (OSError, RuntimeError) as exc:
@@ -1406,8 +1745,11 @@ class Guard:
         self.licences = licences
         self.lock_timeout_s = float(lock_timeout_s)
         self.clock = clock
+        # A run's stop deadline (bbsim.stop.deadline in a job; time.monotonic, None without a stop), read again at every
+        # lock attempt and settle poll, so that a later signal's tightening reaches the wait under way (HF-059).
+        self.deadline: Callable[[], float | None] = deadline if deadline is not None else _no_deadline
         self.last_reservation_id: str | None = None
-        self.last_path_script: PathScript | None = None
+        self.last_path_script: VerifiedScript | None = None
         self._depth = 0
         self._nonce: str | None = None
 
@@ -1446,47 +1788,96 @@ class Guard:
             finally:
                 self._depth -= 1
             return
-        nonce = self._acquire()
-        self._nonce, self._depth = nonce, 1
+        nonce, handoff = self._acquire()
         try:
+            self._nonce, self._depth = nonce, 1
+            handoff.lift()                      # a TERM or USR1 held since the mkdir is taken here (CDX-049)
             yield
         finally:
             self._depth, self._nonce = 0, None
-            self._release(nonce)
+            try:
+                release = _signals_blocked()    # and one during the release, once the lock is gone (CDX-049)
+            except BaseException:               # one taken as the block began: the lock is still released
+                self._release(nonce)
+                raise
+            with release:
+                self._release(nonce)
 
-    def _acquire(self) -> str:
-        deadline = time.monotonic() + self.lock_timeout_s
+    def lock_window_s(self) -> float | None:
+        """Seconds left in which a locked section may still start: a stop's deadline less ``LOCK_MARGIN_S`` less now,
+        negative once the window has closed, or None without a stop (HF-059)."""
+        stop_at = self.deadline()
+        if stop_at is None:
+            return None
+        return float(stop_at) - LOCK_MARGIN_S - time.monotonic()
+
+    def _open_window(self, since: float) -> float | None:
+        """``lock_window_s``, or ``LockWindowClosed`` once it is negative (``since``: when this wait began)."""
+        left = self.lock_window_s()
+        if left is not None and left < 0:
+            raise LockWindowClosed(f"a stop's deadline is {left + LOCK_MARGIN_S:.1f} s away, under the "
+                                   f"{LOCK_MARGIN_S:g} s within which no locked section starts (HF-059): the guard "
+                                   f"lock {self._lock} is not taken (after {time.monotonic() - since:.1f} s of "
+                                   "waiting)")
+        return left
+
+    def _acquire(self) -> tuple[str, _SignalBlock]:
+        """Make the lock directory and write its owner record; the nonce, and the handoff's still open signal block.
+        Contention is retried every ``LOCK_POLL_S`` for ``lock_timeout_s``. A stop's deadline is read again at every
+        attempt: with under ``LOCK_MARGIN_S`` left no attempt is made (``LockWindowClosed``), and no wait goes past
+        deadline − ``LOCK_MARGIN_S`` (HF-059).
+
+        Each attempt holds TERM and USR1 (``_signals_blocked``) from just before ``os.mkdir``. A failed attempt lifts
+        its block, and the wait runs in the signal state found before this thread's outermost block
+        (``_signals_open``), so a stop raises there with nothing held. On success the block stays open, and ``locked``
+        lifts it first thing inside the ``try`` whose ``finally`` releases the lock (CDX-049)."""
+        start = time.monotonic()
+        limit = start + self.lock_timeout_s
         while True:
+            self._open_window(start)
+            handoff = _signals_blocked()
             try:
                 os.mkdir(self._lock)
-                break
             except FileExistsError:
-                pass
-            except OSError as exc:
-                raise GuardRefused(f"cannot create the guard lock {self._lock}: {exc}") from exc
-            if time.monotonic() >= deadline:
+                handoff.lift()
+            except BaseException as exc:
+                handoff.lift()
+                if isinstance(exc, OSError):
+                    raise GuardRefused(f"cannot create the guard lock {self._lock}: {exc}") from exc
+                raise
+            else:
+                break
+            if time.monotonic() >= limit:
                 raise GuardRefused(self._lock_timeout_message(self.lock_info()))
-            time.sleep(LOCK_POLL_S)
+            pause = LOCK_POLL_S
+            left = self._open_window(start)
+            if left is not None:
+                pause = min(pause, left)
+            with _signals_open():
+                time.sleep(pause)
         nonce = secrets.token_hex(16)
         try:
             _write_json_atomic(self._lock / _OWNER, {"nonce": nonce, "utc": self._now(), **_owner_identity()})
         except BaseException:
             # The directory is ours and holds no complete record: remove it, or leave it for recover-lock.
             try:
-                children = list(self._lock.iterdir())
-            except OSError:
-                children = []
-            for child in children:
                 try:
-                    child.unlink()
+                    children = list(self._lock.iterdir())
+                except OSError:
+                    children = []
+                for child in children:
+                    try:
+                        child.unlink()
+                    except OSError:
+                        pass
+                try:
+                    os.rmdir(self._lock)
                 except OSError:
                     pass
-            try:
-                os.rmdir(self._lock)
-            except OSError:
-                pass
+            finally:
+                handoff.lift()
             raise
-        return nonce
+        return nonce, handoff
 
     def _release(self, nonce: str) -> None:
         owner, _ = _read_json(self._lock / _OWNER)
@@ -1904,12 +2295,13 @@ class Guard:
 
     # admission
     def submit(self, *, kind: str, slots: int, cap: int, argv: list[str], stdin: bytes | None = None,
-               env: Mapping[str, str] | None = None, context: dict) -> str:
+               env: Mapping[str, str] | None = None, context: dict, script: VerifiedScript | None = None) -> str:
         """Reserve, run ``sbatch --parsable --export=ALL <argv>`` and bind the returned job id, under one lock.
 
-        By path (``stdin`` None) the script is verified as ``check_path_mode_script`` verifies it, whoever calls:
-        ``kind`` and ``slots`` must be the script's, sbatch gets its resolved path, and the context records the
-        verified facts as ``path_script`` (also ``last_path_script``). Any interruption of sbatch, an exception or
+        By path (``stdin`` None) only with ``script``, a script the caller verified: the script argument must resolve
+        to its path and hold its bytes, ``kind`` and ``slots`` must be the script's, sbatch gets its resolved path, and
+        the context records its facts as ``path_script`` (also ``last_path_script``). Without ``script`` nothing is
+        submitted by path. Any interruption of sbatch, an exception or
         not, leaves the reservation uncertain.
         """
         _check_kind_slots(kind, slots)
@@ -1919,6 +2311,11 @@ class Guard:
         extras = _check_env_extras(env)
         if stdin is not None and not isinstance(stdin, (bytes, bytearray)):
             raise GuardRefused("stdin must be the captured script's bytes")
+        if stdin is not None and script is not None:
+            raise GuardRefused("a submission takes stdin or a verified script, not both")
+        if stdin is None and script is None:
+            raise GuardRefused("a submission without stdin needs a script its caller verified; nothing is submitted "
+                               "by path otherwise")
         argv = list(argv)
         options, index = _split_internal(argv, stdin_mode=stdin is not None)
         _check_array(kind, slots, options)
@@ -1926,7 +2323,8 @@ class Guard:
         if stdin is not None:
             data = bytes(stdin)
         else:
-            verified = check_path_mode_script(argv[index])
+            verified = script
+            _check_verified_script(verified, argv[index])
             if (kind, slots) != (verified.kind, verified.slots):
                 raise GuardRefused(f"{verified.name} is submitted as --kind {verified.kind} --slots {verified.slots}, "
                                    f"not --kind {kind} --slots {slots}")
@@ -2270,10 +2668,13 @@ class Guard:
 
         ``stopped`` needs independent complete evidence: no launch scope was ever recorded (``Hfss()`` was never
         called), the host has rebooted since, or the scope root's subtree (the whole job's cgroup inside a Slurm job,
-        the launcher's own outside one) was read in full on its host and holds none of the launch's processes. A
-        recorded desktop or solver alive with its start identity, or any process of that subtree started since the
-        launch, is ``live``. Anything else, an empty process list, a vanished or reused pid, another
-        host, an unreadable cgroup included, is ``unknown``. Accounting and Slurm's settings are never read here.
+        the launcher's own outside one) was read in full on its host and holds none of the launch's processes, and
+        every recorded process is resolved (gone, its pid reused, or exited). A recorded desktop or solver alive with
+        its start identity, or any process of that subtree started since the launch, is ``live``. A recorded process
+        that cannot be read or whose start cannot be compared is ``unknown`` (basis ``recorded_unresolved``) even beside
+        an empty subtree, since it may live outside it (CDX-051). Anything else, an empty process list, a vanished or
+        reused pid, another host, an unreadable cgroup included, is ``unknown``. Accounting and Slurm's settings are
+        never read here.
         """
         try:
             here = self.observer.host()
@@ -2339,11 +2740,19 @@ class Guard:
         recorded_root = (scope.get("cgroup") or {}).get("scope_root") if isinstance(scope.get("cgroup"), dict) else None
         evidence["scope_root"] = dict(recorded_root) if isinstance(recorded_root, dict) else None
         where = f"the {'job' if cg.get('root') == 'job' else 'launcher'}'s cgroup {cg.get('dir')}"
+        if cg.get("complete") and cg.get("live"):
+            evidence.update(basis="cgroup", live=cg["live"],
+                            detail=f"{len(cg['live'])} process(es) in {where} started since the launch")
+            return "live", evidence
+        unresolved = [r for r in recorded if r["now"] in ("unreadable", "unverifiable")]
+        if unresolved:                          # CDX-051: it may live outside the subtree just read
+            seen = ", ".join(f"{r['pid']} {r['now']}" + (f" ({r['error']})" if r.get("error") else "")
+                             for r in unresolved)
+            evidence.update(basis="recorded_unresolved",
+                            detail=f"recorded process(es) {seen}: neither alive nor gone can be established, and "
+                                   f"{where} need not hold them, so its listing is no proof of cleanup (HF-058(2))")
+            return "unknown", evidence
         if cg.get("complete"):
-            if cg.get("live"):
-                evidence.update(basis="cgroup", live=cg["live"],
-                                detail=f"{len(cg['live'])} process(es) in {where} started since the launch")
-                return "live", evidence
             evidence.update(basis="cgroup_empty", detail=f"{where} holds no process started since the launch, other "
                                                          "than the launcher and its ancestors")
             return "stopped", evidence
@@ -2544,13 +2953,20 @@ def check_job_guard(*, kinds: Sequence[str] | None = None, env: Mapping[str, str
 
 
 class LaunchLease(str):
-    """A launch lease's id (a ``str``) with the ``Guard`` that holds it."""
+    """A launch lease's id (a ``str``) with the ``Guard`` that holds it. ``settled`` is set True by whatever has
+    already settled the lease (a stop's own release), so that ``launch_lease_from_env`` does not settle it again.
+    ``stop_report`` is the report of a stop the settle handed the lease to (``stop_lease_scope``), kept beside the
+    run's own result; None otherwise."""
 
     guard: Guard
+    settled: bool = False
+    stop_report: dict | None = None
 
     def __new__(cls, lease_id: str, guard: Guard) -> LaunchLease:
         obj = super().__new__(cls, lease_id)
         obj.guard = guard
+        obj.settled = False
+        obj.stop_report = None
         return obj
 
 
@@ -2562,30 +2978,38 @@ def _check_wait(value: Any, what: str = "cleanup_wait_s") -> float:
 
 @contextmanager
 def launch_lease_from_env(identity: dict, *, cleanup_wait_s: float = CLEANUP_WAIT_S, observer: Any = None,
-                          scheduler: Scheduler | None = None) -> Iterator[LaunchLease]:
+                          scheduler: Scheduler | None = None,
+                          deadline: Callable[[], float | None] | None = None) -> Iterator[LaunchLease]:
     """A launch lease from the job's guard (``GUARD_ENV``, required; ``RESERVATION_ENV``, optional): ``GuardError``
     before anything when the guard is unset, unreachable or not the shared one, or the reservation is not this job's.
 
     On exit, whatever happened inside, ``settle_lease`` polls the lease's scope every ``CLEANUP_POLL_S`` for up to
     ``cleanup_wait_s`` and releases it on ``stopped``, or keeps it held and logs what it saw (HF-058(2)). A failure to
-    settle leaves the lease held and is logged, never raised over the body's own exception. Every lock this lease's
-    guard takes waits up to ``IN_JOB_LOCK_TIMEOUT_S``, since a concurrent submission can hold it longer than the
-    operator's ``LOCK_TIMEOUT_S``.
+    settle leaves the lease held and is logged, never raised over the body's own exception. A lease the body marked
+    ``settled`` (a stop that released or kept it itself) is not settled again. Every lock this lease's guard takes
+    waits up to ``IN_JOB_LOCK_TIMEOUT_S``, since a concurrent submission can hold it longer than the operator's
+    ``LOCK_TIMEOUT_S``. ``deadline`` (``bbsim.stop.deadline`` in a run) is the guard's: a stop's deadline ends every
+    lock wait and the settle by deadline − ``LOCK_MARGIN_S`` (HF-059).
     """
     wait = _check_wait(cleanup_wait_s)
     found = check_job_guard()
     guard = Guard(found["root"], scheduler if scheduler is not None else SlurmScheduler(),
-                  lock_timeout_s=IN_JOB_LOCK_TIMEOUT_S, observer=observer)
-    lease = LaunchLease(guard.acquire_lease(reservation_id=found["reservation"], identity=identity), guard)
-    try:
-        yield lease
-    finally:
+                  lock_timeout_s=IN_JOB_LOCK_TIMEOUT_S, observer=observer, deadline=deadline)
+    # CDX-052: TERM and USR1 are held from before the lease is written to the try below, whose finally settles it; a
+    # wait for the guard lock inside acquire_lease runs unblocked, before anything is written (_signals_open).
+    with _signals_blocked() as handoff:
+        lease = LaunchLease(guard.acquire_lease(reservation_id=found["reservation"], identity=identity), guard)
         try:
-            settle_lease(guard, lease, wait_s=wait)
-        except Exception as exc:                # noqa: BLE001 - the lease stays held; never mask the body's error
-            log.error("launch lease %s could not be settled (%s: %s); it stays held until python -m "
-                      "bbsim.licence_guard --root %s release %s --confirm-cleanup REASON after scope-check on its host",
-                      lease, type(exc).__name__, exc, guard.root, lease)
+            handoff.lift()                      # a signal held since the lease was written is taken here
+            yield lease
+        finally:
+            if not lease.settled:
+                try:
+                    settle_lease(guard, lease, wait_s=wait)
+                except Exception as exc:        # noqa: BLE001 - the lease stays held; never mask the body's error
+                    log.error("launch lease %s could not be settled (%s: %s); it stays held until python -m "
+                              "bbsim.licence_guard --root %s release %s --confirm-cleanup REASON after scope-check on "
+                              "its host", lease, type(exc).__name__, exc, guard.root, lease)
 
 
 def describe_evidence(evidence: Mapping[str, Any] | None) -> str:
@@ -2610,23 +3034,48 @@ def describe_evidence(evidence: Mapping[str, Any] | None) -> str:
 def settle_lease(guard: Guard, lease_id: str, *, wait_s: float, poll_s: float | None = None) -> bool:
     """After ``release_desktop``: poll ``cleanup_status`` every ``poll_s`` (``CLEANUP_POLL_S``) for up to ``wait_s``
     and release the lease on ``stopped``, recording ``cleanup_waited_s``; otherwise keep it held, record the wait and
-    log the scope seen (R-j, HF-058(2)). True if released."""
+    log the scope seen (R-j, HF-058(2)). True if released.
+
+    A stop's deadline (the guard's ``deadline``, set by a signal in the way out) found while the scope is not seen
+    stopped, or a lock wait it cut (``LockWindowClosed``), hands the lease over to ``stop_lease_scope`` on this
+    settle's clock, not to a shorter passive wait (HF-059): a survivor of ``release_desktop`` is signalled, and the
+    lease is released by verified cleanup or stays held as it is, never retained, with the operator's scope check and
+    release (L-1 and L-2) logged. The answer is then the stop's release; its report is kept on a ``LaunchLease`` as
+    ``stop_report``, beside the run's own result, which the settle never changes (HF-059, HF-058(2))."""
     wait = _check_wait(wait_s, "wait_s")
     poll = CLEANUP_POLL_S if poll_s is None else _check_wait(poll_s, "poll_s")
     start = time.monotonic()
     status = "unknown"
-    while True:
-        status = guard.cleanup_status(lease_id)
-        if status == "stopped" and guard.release_lease(lease_id,
-                                                       cleanup_waited_s=round(time.monotonic() - start, 3)):
-            log.info("launch lease %s released: its launch scope stopped", lease_id)
-            return True
-        elapsed = time.monotonic() - start
-        if elapsed >= wait:
-            break
-        time.sleep(max(0.0, min(poll, wait - elapsed)))
-    waited = round(time.monotonic() - start, 3)
-    guard.retain_lease(lease_id, cleanup_waited_s=waited)
+
+    def hand_over() -> bool:
+        report = stop_lease_scope(guard, lease_id, deadline=guard.deadline, sleep=time.sleep, clock=time.monotonic)
+        if isinstance(lease_id, LaunchLease):
+            lease_id.stop_report = report
+        log.info("launch lease %s: a stop came during the settle (cleanup %s, after %.1f s); the stop's outcome: %s, "
+                 "%s", lease_id, status, time.monotonic() - start, report["outcome"], report["reason"])
+        return report["release"]
+
+    try:
+        while True:
+            status = guard.cleanup_status(lease_id)
+            if status == "stopped" and guard.release_lease(lease_id,
+                                                           cleanup_waited_s=round(time.monotonic() - start, 3)):
+                log.info("launch lease %s released: its launch scope stopped", lease_id)
+                return True
+            if guard.deadline() is not None:    # a stop in the way out, the scope not yet stopped (HF-059)
+                return hand_over()
+            elapsed = time.monotonic() - start
+            if elapsed >= wait:
+                break
+            pause = min(poll, wait - elapsed)
+            left = guard.lock_window_s()
+            if left is not None:                # the next locked call, at the window's end, is refused
+                pause = min(pause, left)
+            time.sleep(max(0.0, pause))
+        waited = round(time.monotonic() - start, 3)
+        guard.retain_lease(lease_id, cleanup_waited_s=waited)
+    except LockWindowClosed:                    # a stop cut a lock wait: its stop still signals the scope
+        return hand_over()
     rec = guard.lease(lease_id)
     host = (rec.get("scope") or {}).get("host") if isinstance(rec.get("scope"), dict) else None
     log.warning("launch lease %s retained after %.1f s: cleanup %s (%s). It holds its solve slot until its scope is "
@@ -2634,6 +3083,163 @@ def settle_lease(guard: Guard, lease_id: str, *, wait_s: float, poll_s: float | 
                 "--confirm-cleanup REASON", lease_id, waited, status, describe_evidence(rec.get("cleanup_evidence")),
                 guard.root, lease_id, host, lease_id)
     return False
+
+
+def stop_lease_scope(guard: Guard, lease_id: str, *, deadline: Callable[[], float | None],
+                     send: Callable[[int, str, int], bool] | None = None, sleep: Callable[[float], None] = time.sleep,
+                     clock: Callable[[], float] = time.monotonic) -> dict:
+    """A run's stop of its launch scope, with no AEDT call and no subprocess (HF-059, HF-058(2)). It never raises.
+
+    In order, each stage reading ``deadline`` again (the live callable, so a TERM after USR1 shortens a stop already
+    under way), on one monotonic ``clock``:
+    1. the kill set (``ProcScopeObserver.kill_set``), read without the lock;
+    2. TERM to each through ``send(pid, start, sig) -> bool`` (``pidfd_send`` by default, looked up at each call: a
+       process whose pid has another start by then is never signalled);
+    3. at TERM + ``STOP_KILL_AFTER_S`` or deadline − ``LOCK_MARGIN_S``, whichever is first, the kill set read again,
+       so a child started since TERM is in it, and KILL to each;
+    4. the scope root polled (``ProcScopeObserver.scope``) every ``STOP_POLL_S`` without the lock, until it is read in
+       full with no live process or until deadline − ``LOCK_MARGIN_S``;
+    5. only then ``release_lease``, the stop's one locked section, started only with ``LOCK_MARGIN_S`` left
+       however long the scope's reads took, its lock wait cut by the guard's own deadline.
+
+    A lease never launched (no scope recorded) goes straight to 5 (CDX-052). A scope not seen empty, a closed lock
+    window (``LockWindowClosed``), a release that observes the scope otherwise under the lock, or any error leaves the
+    lease held as it is, with no ``retain_lease``, and the log names the operator's scope check and release (L-1 and
+    L-2). Without a deadline (no stop recorded) the stop bounds itself at ``CLEANUP_WAIT_S``. Known limit: the margin
+    bounds when ``release_lease`` starts, not how long its verification and record writes take; a shared-storage stall
+    there that outlives SIGKILL leaves the guard lock to K-1 and K-2, as for any crashed owner.
+
+    Returns {outcome ``verified_cleanup`` or ``held``, killed (every signal attempted, in order: pid, start, comm, why,
+    signal, sent), survivors (the live processes of the last scope read: pid, start, comm), scope_empty_after_s,
+    release, seconds_used, reason}.
+    """
+    t0 = clock()
+    report: dict[str, Any] = {"outcome": "held", "killed": [], "survivors": [], "scope_empty_after_s": None,
+                              "release": False, "seconds_used": 0.0, "reason": None}
+    send = pidfd_send if send is None else send
+    rec: dict = {}
+
+    def stop_at() -> float:
+        value = deadline()
+        return t0 + CLEANUP_WAIT_S if value is None else float(value)
+
+    def window() -> float:                      # seconds in which a locked section may still start
+        return stop_at() - LOCK_MARGIN_S - clock()
+
+    def signal_kill_set(scope: dict, sig: int) -> None:
+        try:
+            targets = guard.observer.kill_set(scope, rec.get("processes") or [])
+        except Exception as exc:                # noqa: BLE001 - nothing signalled; the scope's poll decides
+            log.warning("stop: launch lease %s: the kill set cannot be read (%s: %s)", lease_id, type(exc).__name__,
+                        exc)
+            return
+        name = signal.Signals(sig).name
+        for target in targets:
+            try:
+                sent = bool(send(target["pid"], target["start"], sig))
+            except Exception as exc:            # noqa: BLE001
+                log.warning("stop: %s to %s failed: %s: %s", name, target["pid"], type(exc).__name__, exc)
+                sent = False
+            report["killed"].append({**target, "signal": name, "sent": sent})
+        log.info("stop: launch lease %s: %s sent to %s", lease_id, name,
+                 ", ".join(f"{t['pid']} ({t['comm']}, {t['why']})" for t in targets) or "no process")
+
+    def run() -> str | None:
+        """Steps 1 to 5; the reason the lease stays held, or None once it is released."""
+        nonlocal rec
+        rec = guard.lease(lease_id)             # read without the lock: records are replaced atomically
+        scope = rec.get("scope")
+        if isinstance(scope, dict):
+            signal_kill_set(scope, signal.SIGTERM)
+            term_at = clock()
+            while (left := min(term_at + STOP_KILL_AFTER_S - clock(), window())) > 0:
+                sleep(min(STOP_POLL_S, left))
+            signal_kill_set(scope, signal.SIGKILL)
+            while True:
+                try:
+                    seen = dict(guard.observer.scope(scope))
+                except Exception as exc:        # noqa: BLE001
+                    seen = {"complete": False, "reason": f"the observer failed: {type(exc).__name__}: {exc}"}
+                live = seen.get("live") or []
+                report["survivors"] = [{k: p.get(k) for k in ("pid", "start", "comm")} for p in live]
+                if seen.get("complete") and not live:
+                    report["scope_empty_after_s"] = round(clock() - t0, 3)
+                    break
+                left = window()
+                if left <= 0:
+                    what = (f"{len(live)} live: " + ", ".join(f"{p.get('pid')} ({p.get('comm')})" for p in live)
+                            if seen.get("complete") else f"not read in full: {seen.get('reason')}")
+                    return (f"the launch scope was not seen empty by deadline − {LOCK_MARGIN_S:g} s ({what}), so "
+                            "release_lease was not started")
+                sleep(min(STOP_POLL_S, left))
+        left = window()
+        if left < 0:
+            return (f"the lock window closed: the deadline is {left + LOCK_MARGIN_S:.1f} s away, under the "
+                    f"{LOCK_MARGIN_S:g} s within which no locked section starts, so release_lease was not started "
+                    "(HF-059)")
+        try:
+            released = guard.release_lease(lease_id, cleanup_waited_s=round(clock() - t0, 3))
+        except LockWindowClosed as exc:
+            return f"the lock window closed while release_lease waited for the guard lock: {exc}"
+        if released:
+            return None
+        try:
+            after = guard.lease(lease_id)
+        except GuardError:
+            after = {}
+        return (f"release_lease observed cleanup {after.get('cleanup')} under the lock "
+                f"({describe_evidence(after.get('cleanup_evidence'))})")
+
+    try:
+        reason = run()
+    except Exception as exc:                    # noqa: BLE001 - the stop never raises; the lease stays held
+        reason = f"the stop failed: {type(exc).__name__}: {exc}"
+    if reason is None:
+        report.update(outcome="verified_cleanup", release=True,
+                      reason="the launch scope was verified empty and release_lease released the lease")
+    else:
+        report["reason"] = reason
+    report["seconds_used"] = round(clock() - t0, 3)
+    if report["release"]:
+        log.info("stop: launch lease %s released by verified cleanup after %.1f s", lease_id, report["seconds_used"])
+        return report
+    scope = rec.get("scope") if isinstance(rec.get("scope"), dict) else {}
+    log.warning("stop: launch lease %s kept held after %.1f s, neither released nor retained: %s. It holds its solve "
+                "slot until a scope check on host %s (L-1) shows SCOPE EMPTY and the logged release (L-2) "
+                "frees it: python -m bbsim.licence_guard --root %s scope-check %s on that host, then release %s "
+                "--confirm-cleanup REASON", lease_id, report["seconds_used"], report["reason"],
+                scope.get("host") or "of the lease", guard.root, lease_id, lease_id)
+    return report
+
+
+def pidfd_send(pid: int, start: str | None, sig: int, *, proc_root: str | os.PathLike = "/proc") -> bool:
+    """``stop_lease_scope``'s default ``send`` (HF-059, HF-058(2)): signal ``pid`` only while it is the process that
+    started at ``start``. It opens a pidfd for the pid, then compares the start in ``<proc_root>/<pid>/stat``, and only
+    then signals through the pidfd, which names that process alone: one that exits after the check, whose pid is then
+    taken, cannot be signalled. True if the signal was sent. Without ``os.pidfd_open`` and ``signal.pidfd_send_signal``
+    (macOS, or Linux before 5.3) nothing is ever signalled, so a stop there keeps its lease held (HF-058(2)). It never
+    falls back to ``os.kill`` and starts no subprocess."""
+    open_pidfd = getattr(os, "pidfd_open", None)
+    send_through = getattr(signal, "pidfd_send_signal", None)
+    if open_pidfd is None or send_through is None or not start:
+        return False
+    try:
+        fd = open_pidfd(pid)
+    except OSError:
+        return False
+    try:
+        st = ProcScopeObserver(proc_root).stat(pid)
+        if st is None or st["start"] != start:
+            return False
+        send_through(fd, sig)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def scope_check(guard: Guard, lease_id: str) -> tuple[bool, list[str]]:
@@ -3002,11 +3608,8 @@ def _parser() -> argparse.ArgumentParser:
     which.add_argument("--job", metavar="JOBID",
                        help="the launch leases of a Slurm job, or of an array by its parent id: state, "
                             "cleanup_waited_s and outcome of each")
-    submit = sub.add_parser("submit", help="submit one script of the bridge clone ../bbridge by path: submit "
-                                           "--kind K --slots N --cap N -- <sbatch options> <script> [script args]")
-    submit.add_argument("--kind", choices=KINDS, required=True)
-    submit.add_argument("--slots", type=int, required=True)
-    submit.add_argument("--cap", type=int, required=True)
+    sub.add_parser("submit", help="not in this module: a submission by path goes through the tool that verifies its "
+                                   "script")
     throttle = sub.add_parser("throttle", help="change a guarded array's throttle")
     throttle.add_argument("parent")
     throttle.add_argument("throttle", type=int)
@@ -3053,23 +3656,6 @@ def _check_inherited_root(root: Path) -> None:
                            "the shared cap")
 
 
-def _cmd_submit(args: argparse.Namespace, guard: Guard, sbatch_args: list[str]) -> int:
-    options, script, script_args = split_user_sbatch_args(sbatch_args)
-    check_user_sbatch_args(options)
-    if script is None:
-        raise GuardRefused("submit names one bridge script after the sbatch options")
-    context = {"source": "submit by path", "sbatch_options": options, "script_args": script_args,
-               "cwd": os.getcwd()}
-    job = guard.submit(kind=args.kind, slots=args.slots, cap=args.cap, argv=[*options, script, *script_args],
-                       context=context)
-    verified = guard.last_path_script
-    print(job)
-    print(f"licence_guard: submitted {verified.name} as job {job}, reservation {guard.last_reservation_id} "
-          f"({args.kind}, {args.slots} slot(s), cap {args.cap}); bridge {verified.bridge_commit}, script sha256 "
-          f"{verified.sha256}", file=sys.stderr)
-    return 0
-
-
 def main(argv: list[str] | None = None, *, scheduler: Scheduler | None = None, observer: Any = None,
          licences: LicenceServer | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
@@ -3079,12 +3665,17 @@ def main(argv: list[str] | None = None, *, scheduler: Scheduler | None = None, o
         argv, sbatch_args = argv[:cut], argv[cut + 1:]
     parser = _parser()
     try:
-        args = parser.parse_args(argv)
+        args, unknown = parser.parse_known_args(argv)
+        if unknown and args.command != "submit":     # submit refuses below, whatever follows it
+            parser.error(f"unrecognized arguments: {' '.join(unknown)}")
     except SystemExit as exc:             # argparse has printed its message
         return 2 if exc.code else 0
     try:
-        if (args.command == "submit") != (sbatch_args is not None):
-            raise GuardRefused("submit, and only submit, takes '--' followed by the sbatch options and the script")
+        if args.command == "submit":
+            raise GuardRefused("this module has no path-mode submit: a submission by path goes through the tool that "
+                               "verifies its script and hands it to Guard.submit")
+        if sbatch_args is not None:
+            raise GuardRefused("no command of this module takes '--'")
         if args.command == "lock-test-check":
             ok, lines = check_lock_test(args.test_dir, hosts=args.hosts, iterations=args.iterations,
                                         min_switches=args.min_switches)
@@ -3117,8 +3708,6 @@ def main(argv: list[str] | None = None, *, scheduler: Scheduler | None = None, o
                 return 0
             print(format_usage(guard.root, guard.usage()))
             return 0
-        if args.command == "submit":
-            return _cmd_submit(args, guard, sbatch_args)
         if args.command == "throttle":
             guard.change_throttle(args.parent, args.throttle, cap=args.cap)
             print(f"THROTTLE {args.parent} {args.throttle}")
