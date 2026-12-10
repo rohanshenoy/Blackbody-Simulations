@@ -74,7 +74,7 @@ from typing import Any
 import numpy as np
 
 from bbsim import aedt_temp as tempdir
-from bbsim import array_plan, dataset_v2, frequency_grid, licence_guard, stop
+from bbsim import array_plan, dataset_v2, exit_lattice, frequency_grid, licence_guard, stop
 from bbsim.config import RunConfig, build_config, config_to_dict, load_config
 from bbsim.dataset_record import REEXPORT_TOOL, build_dataset_record, build_dataset_record_v2, modes_record_v2
 from bbsim.dataset_v2 import DatasetV2Error
@@ -526,7 +526,7 @@ def _check_versions_for_reference(reference: Mapping | None, versions: Mapping[s
 
 
 def lattice_record(expected: Mapping) -> tuple[list[float], list[float], list[float], list[int]]:
-    """A plan task's lattice record (``array_plan.predict_exit_lattice``'s) as its bounds, steps and node counts along
+    """A plan task's lattice record (``exit_lattice.predict_exit_lattice``'s) as its bounds, steps and node counts along
     x_e, y_e and z_e; ``ValueError`` for a record that is not a lattice."""
     try:
         lo, hi, step = ([float(v) for v in expected[name]] for name in ("lo_mm", "hi_mm", "step_mm"))
@@ -553,7 +553,7 @@ def _require_expected_lattice(face_geometry: Any, lattice: Any, expected: Mappin
         except ValueError as exc:
             problems.append(str(exc))
         else:   # the array_run check's exit_grid row compares the declared lattice with the plan's the same way
-            problems += array_plan.lattice_problems("the exit face's lattice", lattice.lo_mm, lattice.hi_mm,
+            problems += exit_lattice.lattice_problems("the exit face's lattice", lattice.lo_mm, lattice.hi_mm,
                                                     lattice.step_mm, lattice.counts, *plan)
     if problems:
         raise RuntimeError("the exit face's lattice is not the plan's prediction from the frozen geometry, so nothing "
