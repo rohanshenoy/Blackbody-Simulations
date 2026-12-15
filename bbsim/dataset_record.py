@@ -31,6 +31,7 @@ TRANSMITTANCE = {
 _SHAPES = {"rectangle": "box", "disc": "cylinder"}
 
 SCHEMA_VERSION_V2 = "2.0"
+SCHEMA_VERSION_V3 = "3.0"                     # OR-062: Jason's power pair, no divisor, unscaled fields
 MODEL_KIND_V2 = "screen_free_abc"
 CONVENTIONS_V2 = {"time_dependence": "exp(+j omega t)", "phasor": "peak"}
 PLANE_TOLERANCE_M_V2 = 1e-12   # X = 0 on every row; BBRsim's tolerance (CDX-023)

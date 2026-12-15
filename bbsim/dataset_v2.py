@@ -1111,3 +1111,251 @@ def build(extracted: Mapping[int, Extracted], grid: ExitGrid, cross_section: Map
     rho_records = [{**head(k), "rho": float(rho_values[k])} for k in range(n_keys)]
     return DatasetV2Result(waveguide=tables, far_field={e: extracted[e].far_field for e in (0, 1)}, blocks=blocks,
                            raw_powers_per_key=raw_powers, flux_over_abs_re_s=ratios, rho_per_key=rho_records)
+
+
+# --- The 3.0 format: Jason's power pair, no divisor, unscaled fields (OR-062) ------------------------------------------
+#
+# T = OutgoingPower / IngoingPower, OutgoingPower the integral of |Re S| over the exit face (exactly 0 when dark), the
+# fields as exported, 15 columns with the 2.0 labels and no InterceptFactor. The sidecar is the 2.0 one without the
+# divisor and the field scale; each record carries t, the dark flag and the raw flux. A 2.x input is never read as 3.0:
+# it is converted first, and every refusal of one ends by naming the converter.
+
+WAVEGUIDE_COLUMNS_V3: tuple[str, ...] = tuple(schema.WAVEGUIDE_COLUMNS_V2[:15])
+TRANSMITTANCE_DEFINITION_V3 = "OutgoingPower / IngoingPower"
+TRANSMITTANCE_NUMERATOR_V3 = "abs_re_s_over_exit_face"
+# TRANSMITTANCE_INCOMING ("area_times_intensity_undivided") is the same in 3.0.
+CONVERT_COMMAND = "python -m bbsim.convert_dataset"
+
+# The 2.0 fields that 3.0 removed, by the block they lived in; ``records`` refuses each where it appears.
+_REMOVED_TRANSMITTANCE = ("c_key", "cell_90", "cell_90_assumes", "above_one")
+_REMOVED_PER_KEY = ("c_k",)
+_REMOVED_PER_POLARIZATION = ("t_flux", "outgoing_power_abs_re_s_w")
+_REMOVED_EXIT_FIELD = ("scale",)
+_POLARIZATIONS = ("0", "1")
+
+
+def is_dark(abs_w: float, incoming_w: float) -> bool:
+    """A record is dark when its |Re S| over the exit face is at or below ``DARK_REL`` times the entrance power A I
+    (OR-038, on the 3.0 numerator)."""
+    return float(abs_w) <= DARK_REL * float(incoming_w)
+
+
+@dataclasses.dataclass(frozen=True)
+class Records:
+    """A 3.0 sidecar's per-key records, as ``records`` reads them.
+
+    ``keys``: (phi_deg, theta_deg) in the order of ``transmittance.per_key``. ``t``, ``dark``, ``flux_w``
+    (``exit_flux_re_s_dot_n_w``, None only in a converted sidecar) and ``ff_over_flux`` (``far_field.ff_over_flux``,
+    matched to ``keys`` by angle) are per polarization 0 and 1, by key position. ``converted``: the sidecar's
+    ``provenance.converted_from``, None for a sidecar the runner wrote.
+    """
+
+    keys: list[tuple[float, float]]
+    t: dict[int, list[float]]
+    dark: dict[int, list[bool]]
+    flux_w: dict[int, list[float | None]]
+    ff_over_flux: dict[int, list[float | None]]
+    converted: Mapping | None
+
+
+def _is_schema_major(version: str, major: int) -> bool:
+    """``tree_invariant.schema_major``'s recognition of a version family: "3" or "3.<anything>"."""
+    return version == str(major) or version.startswith(f"{major}.")
+
+
+def converted_from(sidecar: Mapping) -> Mapping | None:
+    """``provenance.converted_from`` when it is an object; None when it is absent; ``DatasetV2Error`` when it is
+    present and not an object (null included)."""
+    if not isinstance(sidecar, Mapping) or "provenance" not in sidecar:
+        return None
+    provenance = sidecar["provenance"]
+    if not isinstance(provenance, Mapping):
+        raise DatasetV2Error(f"provenance must be an object, got {provenance!r}")
+    if "converted_from" not in provenance:
+        return None
+    value = provenance["converted_from"]
+    if not isinstance(value, Mapping):
+        raise DatasetV2Error(f"provenance.converted_from must be an object when present, got {value!r}")
+    return value
+
+
+def _field(mapping: Mapping, name: str, at: str) -> Any:
+    """``mapping[name]``, refused when absent, naming the whole path ``at.name``."""
+    if name not in mapping:
+        raise DatasetV2Error(f"{at}.{name} is missing")
+    return mapping[name]
+
+
+def _object(value: object, at: str) -> Mapping:
+    if not isinstance(value, Mapping):
+        raise DatasetV2Error(f"{at} must be an object, got {value!r}")
+    return value
+
+
+def _excitation_keys(sidecar: Mapping) -> list[tuple[float, float]]:
+    """The declared excitation grid, ``incident_phi_deg`` x ``incident_theta_deg``, phi outer: two non-empty lists of
+    finite numbers, no value repeated within ``KEY_TOL_DEG``."""
+    _object(require(sidecar, "excitation", where="the sidecar"), "excitation")
+    axes = []
+    for name in ("incident_phi_deg", "incident_theta_deg"):
+        at = f"excitation.{name}"
+        values = require(sidecar, "excitation", name, where="the sidecar")
+        if not isinstance(values, list) or not values:
+            raise DatasetV2Error(f"{at} must be a non-empty list, got {values!r}")
+        numbers = [finite_number(v, at) for v in values]
+        ordered = sorted(numbers)
+        if any(b - a <= KEY_TOL_DEG for a, b in zip(ordered, ordered[1:])):
+            raise DatasetV2Error(f"{at} repeats a value: {numbers}")
+        axes.append(numbers)
+    return [(phi, theta) for phi in axes[0] for theta in axes[1]]
+
+
+def _record_key(record: object, at: str) -> tuple[float, float]:
+    record = _object(record, at)
+    return (finite_number(_field(record, "phi_deg", at), f"{at}.phi_deg"),
+            finite_number(_field(record, "theta_deg", at), f"{at}.theta_deg"))
+
+
+def _polarizations(record: Mapping, at: str) -> Mapping:
+    pols = _object(_field(record, "polarizations", at), f"{at}.polarizations")
+    if set(pols) != set(_POLARIZATIONS):
+        raise DatasetV2Error(f"{at}.polarizations must hold exactly '0' and '1', got {list(pols)!r}")
+    return pols
+
+
+def _keyed_list(listed: object, at: str,
+                declared: list[tuple[float, float]]) -> list[tuple[int, tuple[float, float], Mapping]]:
+    """Each record of a per-key list, in list order, with its position in ``declared`` and its own key: exactly one
+    record at each declared key (within ``KEY_TOL_DEG``), none repeated, none outside, no two at one declared key."""
+    if not isinstance(listed, list) or not listed:
+        raise DatasetV2Error(f"{at} must be a non-empty list of per-key records, got {listed!r}")
+    keys = [_record_key(record, f"{at}[{i}]") for i, record in enumerate(listed)]
+    for i, key in enumerate(keys):
+        j = key_position(keys[:i], *key)
+        if j is not None:
+            raise DatasetV2Error(f"{at} repeats the key {key_text(key)} (records {j} and {i})")
+    out = []
+    holder: dict[int, int] = {}                                 # declared position -> the record at it
+    for i, key in enumerate(keys):
+        k = key_position(declared, *key)
+        if k is None:
+            raise DatasetV2Error(f"{at}[{i}] is at {key_text(key)}, outside the declared excitation grid")
+        if k in holder:                         # two records each within KEY_TOL_DEG of one key, farther apart
+            raise DatasetV2Error(f"{at}[{i}] is at {key_text(key)}, the declared key that {at}[{holder[k]}] already "
+                                 "holds")
+        holder[k] = i
+        out.append((k, key, listed[i]))
+    missing = [declared[k] for k in range(len(declared)) if k not in holder]
+    if missing:
+        raise DatasetV2Error(f"{at} lacks the declared key {key_text(missing[0])} ({len(missing)} declared keys "
+                             "missing)")
+    return out
+
+
+def _records(sidecar: object) -> Records:
+    sidecar = _object(sidecar, "the sidecar")
+    version = sidecar.get("schema_version")
+    if not isinstance(version, str):
+        raise DatasetV2Error(f"schema_version must be a string, got {version!r}")
+    if _is_schema_major(version, 2):
+        raise DatasetV2Error(f"schema_version {version!r} is the interim 2.x format, which this reader does not read: "
+                             f"convert the dataset to 3.0 first with {CONVERT_COMMAND}")
+    if not _is_schema_major(version, 3):
+        raise DatasetV2Error(f"schema_version {version!r} is not 3 or 3.x")
+    converted = converted_from(sidecar)
+
+    transmittance = _object(require(sidecar, "transmittance", where="the sidecar"), "transmittance")
+    for name, expected in (("definition", TRANSMITTANCE_DEFINITION_V3), ("numerator", TRANSMITTANCE_NUMERATOR_V3),
+                           ("incoming", TRANSMITTANCE_INCOMING)):
+        value = _field(transmittance, name, "transmittance")
+        if value != expected:
+            raise DatasetV2Error(f"transmittance.{name} must be {expected!r}, got {value!r}")
+    for name in _REMOVED_TRANSMITTANCE:
+        if name in transmittance:
+            raise DatasetV2Error(f"transmittance.{name} is a 2.0 field that 3.0 removed")
+    exit_field = _object(require(sidecar, "exit_field", where="the sidecar"), "exit_field")
+    for name in _REMOVED_EXIT_FIELD:
+        if name in exit_field:
+            raise DatasetV2Error(f"exit_field.{name} is a 2.0 field that 3.0 removed")
+    columns = _field(exit_field, "columns", "exit_field")
+    if not isinstance(columns, list) or columns != list(WAVEGUIDE_COLUMNS_V3):
+        raise DatasetV2Error(f"exit_field.columns must be the 15 labels {list(WAVEGUIDE_COLUMNS_V3)}, got {columns!r}")
+
+    declared = _excitation_keys(sidecar)
+    at_list = "transmittance.per_key"
+    per_key = _keyed_list(_field(transmittance, "per_key", "transmittance"), at_list, declared)
+    keys: list[tuple[float, float]] = []
+    t: dict[int, list[float]] = {0: [], 1: []}
+    dark: dict[int, list[bool]] = {0: [], 1: []}
+    flux: dict[int, list[float | None]] = {0: [], 1: []}
+    position: dict[int, int] = {}                     # declared position -> position in keys
+    for i, (k, key, record) in enumerate(per_key):
+        at = f"{at_list}[{i}]"
+        for name in _REMOVED_PER_KEY:
+            if name in record:
+                raise DatasetV2Error(f"{at}.{name} is a 2.0 field that 3.0 removed")
+        pols = _polarizations(record, at)
+        keys.append(key)
+        position[k] = i
+        for e in (0, 1):
+            pat = f"{at}.polarizations.{e}"
+            entry = _object(pols[str(e)], pat)
+            for name in _REMOVED_PER_POLARIZATION:
+                if name in entry:
+                    raise DatasetV2Error(f"{pat}.{name} is a 2.0 field that 3.0 removed")
+            value = finite_number(_field(entry, "t", pat), f"{pat}.t")
+            if value < 0.0:
+                raise DatasetV2Error(f"{pat}.t must be >= 0, got {value!r}")
+            is_dark_flag = _field(entry, "dark", pat)
+            if not isinstance(is_dark_flag, bool):
+                raise DatasetV2Error(f"{pat}.dark must be true or false, got {is_dark_flag!r}")
+            if is_dark_flag and value != 0.0:
+                raise DatasetV2Error(f"{pat} is dark but its t is {value!r}, not 0")
+            if not is_dark_flag and value == 0.0:
+                raise DatasetV2Error(f"{pat} is lit but its t is 0")
+            raw = _field(entry, "exit_flux_re_s_dot_n_w", pat)
+            if raw is None and converted is not None:
+                flux_value = None
+            else:
+                flux_value = finite_number(raw, f"{pat}.exit_flux_re_s_dot_n_w")
+            t[e].append(value)
+            dark[e].append(is_dark_flag)
+            flux[e].append(flux_value)
+
+    far_field = _object(require(sidecar, "far_field", where="the sidecar"), "far_field")
+    at_ff = "far_field.ff_over_flux"
+    ratios = _keyed_list(_field(far_field, "ff_over_flux", "far_field"), at_ff, declared)
+    ff: dict[int, list[float | None]] = {0: [None] * len(keys), 1: [None] * len(keys)}
+    for i, (k, _, record) in enumerate(ratios):
+        at = f"{at_ff}[{i}]"
+        pols = _polarizations(record, at)
+        for e in (0, 1):
+            value = pols[str(e)]
+            ff[e][position[k]] = None if value is None else finite_number(value, f"{at}.polarizations.{e}")
+
+    return Records(keys=keys, t=t, dark=dark, flux_w=flux, ff_over_flux=ff, converted=converted)
+
+
+def records(sidecar: Mapping, where: str) -> Records:
+    """The per-key records of a 3.0 sidecar (``schema_version`` "3" or "3.x"), refused with ``DatasetV2Error`` whose
+    message starts with ``where``.
+
+    Refused: a version outside 3.x (a 2.x one with a message ending in ``CONVERT_COMMAND``); a ``transmittance``
+    definition, numerator or incoming string other than 3.0's; any field 3.0 removed (``transmittance`` ``c_key``,
+    ``cell_90``, ``cell_90_assumes``, ``above_one``; a per-key ``c_k``; a record's ``t_flux`` or
+    ``outgoing_power_abs_re_s_w``; ``exit_field.scale``); ``exit_field.columns`` other than ``WAVEGUIDE_COLUMNS_V3``;
+    a ``per_key`` list absent or empty, with a non-finite angle, a key repeated within ``KEY_TOL_DEG``, or keys other
+    than the declared excitation grid; ``polarizations`` other than exactly "0" and "1"; a ``t`` that is not a finite
+    number >= 0; a ``dark`` that is not a boolean; a dark record with t != 0 or a lit one with t == 0; an
+    ``exit_flux_re_s_dot_n_w`` that is not a finite number, null being read only in a converted sidecar; a
+    ``far_field.ff_over_flux`` without exactly one record per declared key, each with exactly the two polarizations,
+    each null or a finite number; a ``provenance.converted_from`` present and not an object.
+
+    The lists are matched by angle, so the order of ``ff_over_flux`` does not change what a key holds. Nothing ties
+    ``t`` to the flux or the dark flag to ``ff_over_flux``: a record lit by |Re S| whose flux is within the floor reads,
+    with its ratio null.
+    """
+    try:
+        return _records(sidecar)
+    except DatasetV2Error as exc:
+        raise DatasetV2Error(f"{where}: {exc}") from exc
