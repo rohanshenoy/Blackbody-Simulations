@@ -1,4 +1,4 @@
-"""Convert one schema-2.0 dataset on disk into a 3.0 dataset, with no AEDT and no licence (OR-062, spec section 5).
+"""Convert one schema-2.0 dataset on disk into a 3.0 dataset, with no AEDT and no licence (OR-062).
 
 ``python -m bbsim.convert_dataset --source DIR --out DIR [--stem STEM] [--manifest FILE]``
 
@@ -445,6 +445,12 @@ def _load(source: Path, stem: str | None, manifest: Path | None) -> _Plan:
     if incoming[0] != incoming[1]:
         raise ConvertError(f"IngoingPower differs between the polarizations: {incoming[0]!r} and {incoming[1]!r}")
     incoming_w = incoming[0]
+    declared_w = _number(_get(sidecar, "excitation", "incoming_power_w", where=where),
+                         f"{where} excitation.incoming_power_w", positive=True)
+    if abs(incoming_w - declared_w) > REL_TOL * declared_w:
+        raise ConvertError(f"the tables' IngoingPower {incoming_w!r} W is not the sidecar's "
+                           f"excitation.incoming_power_w {declared_w!r} W (limit {REL_TOL:g} relative): the tables' "
+                           "A I and the sidecar's watts disagree")
 
     # The flux: every manifest supplied or copied must be the run's; the first with a raw list supplies it.
     recorded = _get(sidecar, "provenance", "manifest_sha256", where=where)
@@ -476,7 +482,7 @@ def _load(source: Path, stem: str | None, manifest: Path | None) -> _Plan:
                     for k in range(len(records.keys))] for e in _POLARIZATIONS}
 
     # A record dark by |Re S| whose known flux is above the floor contradicts itself (|flux| <= |Re S|): the 3.0 writer
-    # stops on it, so the converter refuses it too (ruling R7). A null flux (2.0-dark, no manifest) cannot trip it.
+    # stops on it, so the converter refuses it too (OR-062). A null flux (2.0-dark, no manifest) cannot trip it.
     floor = dataset_v2.DARK_REL * incoming_w
     for e in _POLARIZATIONS:
         for k, key in enumerate(records.keys):
@@ -578,8 +584,8 @@ def convert(source: Path, out: Path, *, stem: str | None = None, manifest: Path 
         plan = _load(source, stem, None if manifest is None else Path(manifest))
     except ConvertError:
         raise
-    except (DatasetV2Error, OSError, ValueError) as exc:
-        raise ConvertError(str(exc)) from exc
+    except (DatasetV2Error, OSError, ValueError, ArithmeticError) as exc:   # a JSON integer beyond float range too
+        raise ConvertError(f"{type(exc).__name__}: {exc}" if isinstance(exc, ArithmeticError) else str(exc)) from exc
     try:
         os.mkdir(partial)
     except FileExistsError as exc:
