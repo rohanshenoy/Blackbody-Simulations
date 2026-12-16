@@ -48,10 +48,7 @@ import numpy as np
 from bbsim import aedt_temp as tempdir
 from bbsim import dataset_v2, exit_lattice, licence_guard, stop
 from bbsim.config import RunConfig, build_config, config_to_dict, load_config
-# build_dataset_record_v2 is not called here; it stays importable from this module for the cluster's Slurm-script
-# tests that patch it, until they move to the 3.0 builder (OR-062).
-from bbsim.dataset_record import (REEXPORT_TOOL, build_dataset_record, build_dataset_record_v2,  # noqa: F401
-                                  build_dataset_record_v3, modes_record_v2)
+from bbsim.dataset_record import REEXPORT_TOOL, build_dataset_record, build_dataset_record_v3, modes_record_v2
 from bbsim.dataset_v2 import DatasetV2Error
 from bbsim.geometry_spec import is_vacuum, vacuum_refusal
 from bbsim.manifest import (REPO_ROOT, EnvironmentState, EnvironmentStateError, build_manifest, environment_state,

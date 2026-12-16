@@ -5,9 +5,7 @@ record), IngoingPower A I, the fields as exported, under the 15 labels ``WAVEGUI
 T = OutgoingPower / IngoingPower. The exit flux Re S.n stays measured and recorded, and its bound against |Re S| stays a
 gate. ``records`` reads a 3.0 sidecar's per-key records. The module also holds the readers the producer and consumers
 share (``key_text``, ``key_index``, ``row_keys``, ``declared_grid``, ...), so the runner, ``bbsim.compare`` and
-``bbsim.reexport_check`` read a key, a row's key and a declared lattice the same way. The interim 2.0 divisor
-(``cell_90``, ``c_key``), field scale (``scale_factor``) and strings stay importable for the cluster's checker; nothing
-on the writing path uses them.
+``bbsim.reexport_check`` read a key, a row's key and a declared lattice the same way.
 
 Everything here is pure: arrays and numbers in, numbers out, no AEDT. The runner supplies one ``Extracted`` per
 polarization (the raw 1.0-labelled tables and the per-key exit flux and |Re S|), the exit lattice and the declared
@@ -19,7 +17,7 @@ by position, never by label.
 
 Ledger: OR-062 (the 3.0 format; reverses HF-039(1) and OR-034), HF-040 (|E_t|^2 sampler, quadrature weights), HF-042
 (rho from the sampler's density), CDX-015 (far-field fraction), HF-041 and HF-052 (the exporter column-order reference),
-CDX-009 (sanity bound), OR-038 (dark records); HF-049 and OR-036 (the interim cell_90).
+CDX-009 (sanity bound), OR-038 (dark records).
 """
 from __future__ import annotations
 
@@ -43,8 +41,6 @@ if TYPE_CHECKING:
 # A power at or below DARK_REL * (entrance power A*I) is a numerical zero: a record is dark when its |Re S| is (OR-038,
 # OR-062), and a flux within that floor of zero has no far-field ratio.
 DARK_REL = 1e-12
-# The 90 degree cell's divisor floors cos(alpha) here (HF-049, BBRsim's uniform-theta emitter).
-COS_FLOOR = 0.01
 # Accepted range of flux / |Re S| on reachable keys (CDX-009); both ends are inclusive in the check that uses them.
 SANITY_BOUNDS = (0.5, 1.01)
 # A record whose stored OutgoingPower is at or below WEAK_REL of its polarization's largest is exempt from the sanity
@@ -62,59 +58,6 @@ _THETA_90_TOL_DEG = 1e-9
 class DatasetV2Error(ValueError):
     """A dataset quantity cannot be formed, so the run stops before anything is written, or a sidecar's records
     cannot be read (``records``)."""
-
-
-def _is_90(theta_deg: float) -> bool:
-    return abs(float(theta_deg) - 90.0) <= _THETA_90_TOL_DEG
-
-
-def cell_90_band_deg(theta_list: Sequence[float]) -> tuple[float, float]:
-    """(90 - D/2, 90): the 90 deg cell's band, D the gap from 90 deg to the next larger declared theta.
-
-    A declared grid with no 90 deg entry, or none above it, is refused: the band is never guessed.
-    """
-    thetas = sorted({float(t) for t in theta_list})
-    if not any(_is_90(t) for t in thetas):
-        raise DatasetV2Error(f"cell_90 needs a theta = 90 deg key in the declared grid, got {thetas}")
-    above = [t for t in thetas if t > 90.0 + _THETA_90_TOL_DEG]
-    if not above:
-        raise DatasetV2Error(f"cell_90 needs a declared theta above 90 deg to set the band, got {thetas}")
-    delta_deg = above[0] - 90.0
-    return 90.0 - delta_deg / 2.0, 90.0
-
-
-def cell_90(theta_list: Sequence[float], cos_floor: float = COS_FLOOR) -> float:
-    """Divisor of the 90 degree key: 1 / <1 / max(cos alpha, floor)> over the outermost declared band.
-
-    Crossings are uniform in alpha (BBRsim's uniform-theta emitter) from 90 deg - D/2 to 90 deg, where D is the
-    gap from 90 deg to the next larger declared theta. The mean has a closed form through the secant integral
-    ln((1 + sin a) / cos a); above acos(floor) the integrand is the constant 1/floor. A declared grid with no
-    90 deg entry, or none above it, is refused: the band is never guessed.
-    """
-    if not 0.0 < cos_floor < 1.0:
-        raise DatasetV2Error(f"cos_floor must lie in (0, 1), got {cos_floor!r}")
-    lo_deg, _ = cell_90_band_deg(theta_list)
-    a0 = math.radians(lo_deg)
-    half_pi = math.pi / 2.0
-    a_floor = math.acos(cos_floor)
-    if a0 >= a_floor:
-        mean_inverse = 1.0 / cos_floor                       # the whole band lies under the floor
-    else:
-        def sec_integral(a: float) -> float:
-            return math.log((1.0 + math.sin(a)) / math.cos(a))
-        mean_inverse = (sec_integral(a_floor) - sec_integral(a0) + (half_pi - a_floor) / cos_floor) / (half_pi - a0)
-    return 1.0 / mean_inverse
-
-
-def c_key(phi_deg: float, theta_deg: float, theta_list: Sequence[float]) -> float:
-    """The key's intercept factor c_k: |cos theta| off 90 deg, ``cell_90`` at 90 deg.
-
-    ``phi_deg`` is part of the key but does not enter. Keys with theta below 90 deg (unreachable from the
-    exit side of the crack) get |cos theta| too; the value is recorded only.
-    """
-    if _is_90(theta_deg):
-        return cell_90(theta_list)
-    return abs(math.cos(math.radians(float(theta_deg))))
 
 
 def _axis_weights(n: int) -> np.ndarray:
@@ -232,35 +175,6 @@ def _weighted_power(values: np.ndarray, weights: np.ndarray) -> float:
     if w.shape != (et.shape[0],):
         raise DatasetV2Error(f"{w.shape} weights for {et.shape[0]} exit points")
     return float(np.sum(w * np.sum(np.abs(et) ** 2, axis=1)))
-
-
-def scale_factor(values: np.ndarray, weights: np.ndarray, h_y_m: float, h_z_m: float,
-                 flux_w: float, incoming_w: float) -> tuple[float, bool]:
-    """(W, dark): the real factor that makes the weighted tangential field carry the stored exit flux.
-
-    Dark (|flux| <= DARK_REL * incoming): W = 1, the scale rule does not apply. A flux below minus that floor
-    stops the run. Otherwise S = sum_i w_i |E_t,i|^2 h_y h_z / (2 eta0) must be finite and positive, and
-    W = sqrt(flux / S), so that the scaled field reproduces the flux exactly.
-    """
-    flux = float(flux_w)
-    incoming = float(incoming_w)
-    if not math.isfinite(flux):
-        raise DatasetV2Error(f"exit flux is not finite: {flux_w!r}")
-    if not (math.isfinite(incoming) and incoming > 0.0):
-        raise DatasetV2Error(f"entrance power must be finite and positive, got {incoming_w!r}")
-    floor = DARK_REL * incoming
-    if abs(flux) <= floor:
-        return 1.0, True
-    if flux < -floor:
-        raise DatasetV2Error(
-            f"negative exit flux {flux!r} W lies below the dark floor -{floor!r} W (|flux| <= {DARK_REL} A I "
-            "is a numerical zero): the key is unphysical")
-    s = _weighted_power(values, weights) * float(h_y_m) * float(h_z_m) / (2.0 * ETA0)
-    if not (math.isfinite(s) and s > 0.0):
-        raise DatasetV2Error(
-            f"the weighted tangential field integral is {s!r} for a non-dark exit flux {flux!r} W: "
-            "it must be finite and positive to scale the field")
-    return math.sqrt(flux / s), False
 
 
 def rho(values0: np.ndarray, values1: np.ndarray, weights: np.ndarray, dark0: bool, dark1: bool) -> float:
@@ -632,17 +546,11 @@ def _check_reference(reference: dict, aedt_version: str | None, pyaedt_version: 
 
 # --- The tables and sidecar blocks from one job's raw extraction (OR-062, CDX-009, HF-040, HF-042, OR-038) ----------
 #
-# Strings are verbatim from the sidecar field list (ledger HF-047, HF-048); BBRsim's reader compares them. The 2.0
-# transmittance strings, CELL_90_EMITTER and SCALE_RULE describe the interim format only; ``build`` writes none of them.
+# Strings are verbatim from the sidecar field list (ledger HF-047, HF-048); BBRsim's reader compares them.
 
-TRANSMITTANCE_DEFINITION = "OutgoingPower / (IngoingPower * InterceptFactor)"
-TRANSMITTANCE_NUMERATOR = "exit_flux_re_s_dot_n"
 TRANSMITTANCE_INCOMING = "area_times_intensity_undivided"
-TRANSMITTANCE_ABOVE_ONE = "per_photon_cap"
-CELL_90_EMITTER = "uniform_theta"
 QUADRATURE_BY_SHAPE = {"rectangle": "trapezoid", "disc": "uniform_disc"}
 TANGENTIAL_COMPONENTS = ("Ex", "Ey")
-SCALE_RULE = "sum_i w_i abs(E_t,i)^2 h_y h_z / (2 eta0) = outgoing_power_w"
 SAMPLER = "abs_e_t_squared_times_quadrature"
 CROSS_TERM_DENSITY = "e_t_quadrature"
 CROSS_TERM_DEFINITION = ("Re rho = sum_i w_i Re(E_t0,i . conj E_t1,i) / sqrt(sum_i w_i abs(E_t0,i)^2 * "
@@ -1130,9 +1038,9 @@ def build(extracted: Mapping[int, Extracted], grid: ExitGrid, cross_section: Map
 # --- The 3.0 format: Jason's power pair, no divisor, unscaled fields (OR-062) ------------------------------------------
 #
 # T = OutgoingPower / IngoingPower, OutgoingPower the integral of |Re S| over the exit face (exactly 0 when dark), the
-# fields as exported, 15 columns with the 2.0 labels and no InterceptFactor. The sidecar is the 2.0 one without the
-# divisor and the field scale; each record carries t, the dark flag and the raw flux. A 2.x input is never read as 3.0:
-# it is converted first, and every refusal of one ends by naming the converter.
+# fields as exported, the first 15 of the 2.0 labels with no sixteenth column. The sidecar has no divisor and no field
+# scale; each record carries t, the dark flag and the raw flux. A 2.x input is never read as 3.0: it is converted
+# first, and every refusal of one ends by naming the converter.
 
 WAVEGUIDE_COLUMNS_V3: tuple[str, ...] = tuple(schema.WAVEGUIDE_COLUMNS_V2[:15])
 TRANSMITTANCE_DEFINITION_V3 = "OutgoingPower / IngoingPower"
