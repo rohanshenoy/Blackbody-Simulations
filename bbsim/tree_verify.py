@@ -459,8 +459,8 @@ class _Verify:
             return
         if major == 2:
             self.fail(f"{path}: schema_version {sidecar['schema_version']!r} is the interim 2.x format; a tree is "
-                      "schema 3.x: convert the dataset first with python -m bbsim.convert_dataset, then package the "
-                      "conversion (OR-062)")
+                      "schema 3.x (OR-062), so package a 3.0 conversion of the dataset, made first with "
+                      "python -m bbsim.convert_dataset")
             stem.sidecar_data = None
             return
         if major != 3:
