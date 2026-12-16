@@ -232,6 +232,28 @@ def sanity_ratio(flux_w: float, abs_w: float, incoming_w: float) -> float | None
     return flux / absolute
 
 
+def sanity_band_failures(thetas: Sequence[float], stored: Sequence[float],
+                         ratios: Sequence[float | None]) -> list[int]:
+    """The sanity bound (CDX-009) on one polarization's keys, as the 3.0 writer applies it (OR-062): the positions, in
+    key order, of the keys in the band whose flux / |Re S| is None or outside ``SANITY_BOUNDS`` (both ends inclusive).
+
+    The band: theta at or above 90 deg (within the writer's angle tolerance) and a stored OutgoingPower above
+    ``WEAK_REL`` times the polarization's largest stored OutgoingPower. A dark record is stored as 0 and is never in it.
+    ``thetas``, ``stored`` and ``ratios`` are per key, in one order; a ratio is None where it is unknown."""
+    if not len(thetas) == len(stored) == len(ratios):
+        raise DatasetV2Error(f"the sanity band needs one theta, stored power and ratio per key, got {len(thetas)}, "
+                             f"{len(stored)} and {len(ratios)}")
+    lo_bound, hi_bound = SANITY_BOUNDS
+    largest = max(stored)
+    failing = []
+    for k, (theta, power, r) in enumerate(zip(thetas, stored, ratios)):
+        if theta < 90.0 - _THETA_90_TOL_DEG or not power > WEAK_REL * largest:
+            continue
+        if r is None or not lo_bound <= r <= hi_bound:
+            failing.append(k)
+    return failing
+
+
 # --- The exporter column-order reference (HF-041, HF-052) -------------------------------------------------------
 #
 # The six stored exit-field values are interleaved (Re Ex, Im Ex, Re Ey, Im Ey, Re Ez, Im Ez) whatever the 1.0
@@ -971,18 +993,14 @@ def build(extracted: Mapping[int, Extracted], grid: ExitGrid, cross_section: Map
         except DatasetV2Error as exc:
             raise DatasetV2Error(f"at {key_text(key)}: {exc}") from exc
 
-    # Sanity bound (CDX-009) on reachable keys, chosen by the stored OutgoingPower; dark records are stored as 0 and
-    # never inside.
+    # Sanity bound (CDX-009) on reachable keys, chosen by the stored OutgoingPower (``sanity_band_failures``); dark
+    # records are stored as 0 and never inside.
     lo_bound, hi_bound = SANITY_BOUNDS
     failures = []
+    thetas = [theta for _, theta in keys]
     for e in (0, 1):
-        largest = max(stored[e])
-        for k, (phi, theta) in enumerate(keys):
-            if theta < 90.0 - _THETA_90_TOL_DEG or not stored[e][k] > WEAK_REL * largest:
-                continue
-            r = ratio[e][k]
-            if r is None or not lo_bound <= r <= hi_bound:
-                failures.append(f"Ephi={e} at {key_text((phi, theta))}: flux / |Re S| = {r!r}")
+        for k in sanity_band_failures(thetas, stored[e], ratio[e]):
+            failures.append(f"Ephi={e} at {key_text(keys[k])}: flux / |Re S| = {ratio[e][k]!r}")
     if failures:
         raise DatasetV2Error(f"exit flux over |Re S| outside [{lo_bound}, {hi_bound}] on reachable keys: "
                              + "; ".join(failures))
