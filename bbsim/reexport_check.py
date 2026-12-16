@@ -134,9 +134,10 @@ _MISSING = object()
 
 
 def tolerances(eps: float = EPS) -> dict[str, float]:
-    """The tolerances a report records, and assembly expects (``acceptance_gate.expected_tolerances``)."""
+    """The tolerances a report records, and assembly expects (``acceptance_gate.expected_tolerances``); ``power_rel``
+    is ``compare.POWER_REL``, the key power pair's gate (``compare.key_power_problems``)."""
     return {"eps": eps, "abs_re_s_rel": ABS_RE_S_REL, "poynting_rel": POYNTING_REL, "stored_rel": STORED_REL,
-            "coord_m": COORD_M, "key_deg": KEY_DEG, "dark_rel": DARK_REL}
+            "coord_m": COORD_M, "key_deg": KEY_DEG, "dark_rel": DARK_REL, "power_rel": compare.POWER_REL}
 
 
 def required_rows() -> dict[str, str]:
@@ -264,9 +265,7 @@ class _Acceptance:
         self.poynting, self.eps = poynting, eps
         self.largest: dict[str, dict[str, Any]] = {}
         self.keys: list[tuple[float, float]] | None = None
-        self.theta_list: list[float] = []
         self.grid: ExitGrid | None = None
-        self.h_m: tuple[float, float] = (0.0, 0.0)
         self.shape: str | None = None
         self.tables_ok = False
         self.aligned = False
@@ -446,7 +445,6 @@ class _Acceptance:
         s, f = self.source.sidecar, self.fresh.sidecar
         phis, thetas = self._declared_axes(f, "the fresh sidecar")
         self.keys = [(p, t) for p in phis for t in thetas]
-        self.theta_list = thetas
         problems: list[str] = []
         try:
             src_phis, src_thetas = self._declared_axes(s, "the source sidecar")
@@ -477,7 +475,6 @@ class _Acceptance:
             self.grid = dataset_v2.declared_grid(grid_f, "the fresh sidecar's exit_field.grid")
         except dataset_v2.DatasetV2Error as exc:
             raise _Refused(str(exc)) from exc
-        self.h_m = (float(grid_f["y_e"]["step"]), float(grid_f["z_e"]["step"]))   # validated by declared_grid
 
         cs_s = _get(s, "exit_field", "cross_section", where="the source sidecar")
         cs_f = _get(f, "exit_field", "cross_section", where="the fresh sidecar")

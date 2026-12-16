@@ -33,14 +33,13 @@ TRANSMITTANCE = {
 }
 _SHAPES = {"rectangle": "box", "disc": "cylinder"}
 
-SCHEMA_VERSION_V2 = "2.0"
 SCHEMA_VERSION_V3 = "3.0"                     # OR-062: Jason's power pair, no divisor, unscaled fields
 MODEL_KIND_V2 = "screen_free_abc"
 CONVENTIONS_V2 = {"time_dependence": "exp(+j omega t)", "phasor": "peak"}
 PLANE_TOLERANCE_M_V2 = 1e-12   # X = 0 on every row; BBRsim's tolerance (CDX-023)
 REEXPORT_TOOL = "bbsim reexport_v2"
-# Circular-guide cutoff zeros, to the digits the schema-2.0 field list fixes (HF-047, OR-031; no scipy on the 2.0 and
-# 3.0 paths):
+# Circular-guide cutoff zeros, to the digits the schema-2.0 field list fixes (HF-047, OR-031; no scipy on the 3.0
+# path):
 X11P = 1.8411837813   # first zero of J1'  -> TE11
 X01 = 2.4048255577    # first zero of J0   -> TM01
 X21P = 3.0542369282   # first zero of J2'  -> TE21
