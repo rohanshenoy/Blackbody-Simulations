@@ -3,11 +3,11 @@
 Two phases share one AEDT session: ``prepare_and_solve`` sets up the run design in the job's own project copy and
 solves it; ``extract_and_write`` extracts both polarizations into memory, checks them, and only then writes the
 CSVs, the manifest and the dataset sidecar (HF-050, HF-052). ``output.schema`` selects the
-writer: 2 by default (HF-050), 1 for the 1.0 tables until the ``_v2`` trees pass BBRsim's tree check.
+writer: 3 by default (OR-062: Jason's power pair, no divisor), 1 for the 1.0 tables of one-polarization diagnostics.
 
 ``--from-solved JOB_DIR`` replaces the first phase: a finished job's project and ``.aedtresults`` are copied into a
-new job beside it, the solved run design is opened, and ``extract_and_write`` writes schema 2 from the copy with no
-solve, under the source manifest's configuration (HF-050).
+new job beside it, the solved run design is opened, and ``extract_and_write`` writes schema 3 from the copy with no
+solve, under the source manifest's configuration (HF-050, OR-062).
 
 Every run (HF-057): the code checkout's state is read once before the job starts; the session opens with PyAEDT's
 launch timeout, must have opened the job's own copy, and records AEDT's process id and port; AEDT's temp directory is
@@ -48,7 +48,10 @@ import numpy as np
 from bbsim import aedt_temp as tempdir
 from bbsim import dataset_v2, exit_lattice, licence_guard, stop
 from bbsim.config import RunConfig, build_config, config_to_dict, load_config
-from bbsim.dataset_record import REEXPORT_TOOL, build_dataset_record, build_dataset_record_v2, modes_record_v2
+# build_dataset_record_v2 is no longer called here; it stays importable from this module for the cluster's Slurm-script
+# tests that patch it, until they move to the 3.0 builder (OR-062).
+from bbsim.dataset_record import (REEXPORT_TOOL, build_dataset_record, build_dataset_record_v2,  # noqa: F401
+                                  build_dataset_record_v3, modes_record_v2)
 from bbsim.dataset_v2 import DatasetV2Error
 from bbsim.geometry_spec import is_vacuum, vacuum_refusal
 from bbsim.manifest import (REPO_ROOT, EnvironmentState, EnvironmentStateError, build_manifest, environment_state,
@@ -71,7 +74,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--config", type=Path, default=None,
                    help="TOML run configuration (see configs/); required unless --from-solved")
     p.add_argument("--from-solved", type=Path, default=None, metavar="JOB_DIR",
-                   help="Schema 2 re-export with no solve: copy this finished job's project and .aedtresults into a "
+                   help="Schema 3 re-export with no solve: copy this finished job's project and .aedtresults into a "
                         "new job beside it (--job-id required) and extract from the copy; the configuration is the "
                         "job's manifest's, so --config and the overrides below are refused")
     p.add_argument("--frequency-ghz", type=float, default=None)
@@ -82,8 +85,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--aedt-version", default=None)
     p.add_argument("--job-id", default=None, help="Defaults to slurm<SLURM_JOB_ID> or a UTC timestamp")
     p.add_argument("--column-order-reference", type=Path, default=None, metavar="JSON",
-                   help="Schema 2: the exporter column-order reference (HF-041) that the crack1 500 GHz reference "
-                        "job keeps as scratch/column_order_reference.json; required by every other schema-2 job")
+                   help="Schema 3: the exporter column-order reference (HF-041) that the crack1 500 GHz reference "
+                        "job keeps as scratch/column_order_reference.json; required by every other schema-3 job")
     p.add_argument("--aedt-temp", default="off", metavar="{off,task,env,TEMPLATE}",
                    help="AEDT's temp directory (HF-057): off leaves it; task points it at <job>/aedt_temp and sets it "
                         "to --aedt-temp-restore at the end; a path holding {job} (the job directory) is task mode "
@@ -297,9 +300,10 @@ def load_reference(path: Path) -> dict:
 
 def check_before_aedt(cfg: RunConfig, reference: Mapping | None) -> None:
     """Refuse, from the configuration alone and before any job copy or AEDT session, a run whose output cannot be
-    written: under schema 1 a column-order reference (schema 1 neither needs nor applies it); under schema 2
-    anything but both polarizations, a declared theta grid without a 90 deg key and one above it (``cell_90`` is
-    defined by that band, HF-049 and OR-036), and a missing reference on any job but the reference job (HF-041).
+    written: under schema 1 a column-order reference (schema 1 neither needs nor applies it); under schema 3
+    anything but both polarizations, a missing reference on any job but the reference job (HF-041), and a reference
+    job whose grid lacks its two reference keys. No theta = 90 deg key is needed: it served ``cell_90`` (HF-049),
+    which lapses with the divisor (OR-062).
     Under both schemas, first a run with no frequency (solver.frequency_ghz may be absent from a config, for a
     job-array plan to supply; HF-057, OR-047), then an acceptance reference_job that is not an existing directory: the
     job that is to judge this one must exist before a licensed solve (CDX-039)."""
@@ -312,21 +316,17 @@ def check_before_aedt(cfg: RunConfig, reference: Mapping | None) -> None:
                          f"{cfg.acceptance.kind} that is to judge this job needs it (CDX-039)")
     if cfg.output.schema == 1:
         if reference is not None:
-            raise ValueError("a column-order reference applies to schema 2 only; this run writes schema 1 "
+            raise ValueError("a column-order reference applies to schema 3 only; this run writes schema 1 "
                              "(output.schema = 1), which neither requires nor applies it")
         return
     if sorted(cfg.output.polarizations) != [0, 1]:
-        raise DatasetV2Error(f"schema 2 needs both polarizations (output.polarizations = [0, 1]), got "
+        raise DatasetV2Error(f"schema 3 needs both polarizations (output.polarizations = [0, 1]), got "
                              f"{list(cfg.output.polarizations)}; a one-polarization diagnostic writes schema 1")
     exc = cfg.excitation
     theta_values = incident_angle_values(exc.theta_lower_deg, exc.theta_upper_deg, exc.theta_step_deg)
-    try:
-        dataset_v2.cell_90_band_deg(theta_values)
-    except DatasetV2Error as err:
-        raise DatasetV2Error(f"schema 2: {err}; a diagnostic without that key writes schema 1") from err
     if reference is None and not is_reference_job(cfg):
         raise DatasetV2Error(
-            f"schema 2 needs the column-order reference (--column-order-reference JSON): only "
+            f"schema 3 needs the column-order reference (--column-order-reference JSON): only "
             f"{dataset_v2.REFERENCE_DATASET} at {dataset_v2.REFERENCE_GHZ:g} GHz measures its own, and "
             f"{cfg.project.dataset_id} at {float(cfg.solver.frequency_ghz):g} GHz must embed that one (HF-041)")
     if reference is None:
@@ -374,7 +374,7 @@ def run_job(cfg: RunConfig, dirs: JobDirs, job_id: str, reference: dict | None =
             plan_record: Mapping | None = None) -> Path:
     """One frequency: stage the project, open one AEDT session, solve, extract both polarizations, write.
 
-    ``reference`` is the column-order reference object every schema-2 job but the reference job embeds. ``aedt_temp``
+    ``reference`` is the column-order reference object every schema-3 job but the reference job embeds. ``aedt_temp``
     (default off) and ``launch_timeout_s`` set the session (HF-057); ``environment`` is the code checkout's state,
     read here before anything is copied when the caller has not read it. A job-array task (plan mode) also gives
     ``expected_lattice``, its plan's predicted exit lattice, which the exit face must give before the solve, and
@@ -390,7 +390,7 @@ def run_job(cfg: RunConfig, dirs: JobDirs, job_id: str, reference: dict | None =
     with open_session(staged.job_project, cfg.project.design, cfg.project.aedt_version, dirs, temp,
                       launch_timeout_s, cores=cfg.solver.cores) as session:
         hfss = session.hfss
-        if cfg.output.schema == 2:
+        if cfg.output.schema == 3:
             # A stale or unreadable version would stop the run after its licensed solve; it costs seconds here.
             _check_versions_for_reference(reference, aedt_versions(hfss))
         solved = prepare_and_solve(cfg, dirs, job_id, hfss, staged, expected_lattice=expected_lattice)
@@ -422,32 +422,33 @@ def _require_vacuum(solid: Mapping[str, Any]) -> None:
 
 
 def _require_v2_exit_normal(cfg: RunConfig, exit_face: Any) -> None:
-    """Schema 2: exit_flux integrates ScalarZ of Re S, which is the flux Re S.n (HF-039(1), CDX-009) only on an exit
-    face whose outward normal is +z; any other pose is refused, a pose the config leaves unchecked included."""
+    """Schema 3: exit_flux integrates ScalarZ of Re S, which is the flux Re S.n (CDX-009) only on an exit face whose
+    outward normal is +z; the flux stays measured and gated (OR-062), so any other pose is refused, a pose the config
+    leaves unchecked included."""
     if tuple(exit_face.outward_normal) != (0.0, 0.0, 1.0):
         raise DatasetV2Error(
-            f"schema 2 stores the exit flux Integrate(ScalarZ(Re S)), which is Re S.n only when the exit face's "
+            f"schema 3 records the exit flux Integrate(ScalarZ(Re S)), which is Re S.n only when the exit face's "
             f"outward normal is (0, 0, 1) (pose canonical-z); exit face {exit_face.id} has outward normal "
             f"{list(exit_face.outward_normal)} (config pose {cfg.geometry.pose!r})")
 
 
 def _require_v2_lattice(cross_section: Mapping, lattice: Any) -> None:
-    """Schema 2: the quadrature weights and the modes need a rectangle or a disc on the manual exit lattice."""
+    """Schema 3: the quadrature weights and the modes need a rectangle or a disc on the manual exit lattice."""
     shape = cross_section["shape"]
     if shape not in dataset_v2.QUADRATURE_BY_SHAPE or lattice is None:
-        raise DatasetV2Error(f"schema 2 needs a rectangle or disc exit cross-section on the manual exit lattice "
+        raise DatasetV2Error(f"schema 3 needs a rectangle or disc exit cross-section on the manual exit lattice "
                              f"(quadrature weights, modes); got {shape!r}"
                              + ("" if lattice is not None else " without a lattice"))
 
 
 def _require_v2_exit_face(cfg: RunConfig, solved: SolvedContext) -> None:
-    """Both schema-2 exit-face checks on a solved context, whichever path built it (fresh solve or --from-solved)."""
+    """Both schema-3 exit-face checks on a solved context, whichever path built it (fresh solve or --from-solved)."""
     _require_v2_exit_normal(cfg, solved.exit_face)
     _require_v2_lattice(solved.face_geometry.cross_section, solved.lattice)
 
 
 def _check_versions_for_reference(reference: Mapping | None, versions: Mapping[str, Any]) -> None:
-    """Schema 2: the reference job's versions must be evidence; a supplied reference must match them (HF-041)."""
+    """Schema 3: the reference job's versions must be evidence; a supplied reference must match them (HF-041)."""
     aedt, pyaedt = versions.get("aedt"), versions.get("pyaedt")
     if reference is None:
         dataset_v2.check_versions(aedt, pyaedt)
@@ -556,7 +557,7 @@ def prepare_and_solve(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sta
     # Same order as legacy main(): variables, faces/boundaries, exit CS, calculator, setup, sphere, plane wave.
     clear_boundaries_and_excitations(hfss)
     entrance, exit_face = select_faces(hfss, cfg.geometry)
-    if cfg.output.schema == 2:
+    if cfg.output.schema == 3:
         _require_v2_exit_normal(cfg, exit_face)   # before the solve; extract_and_write checks again
     solid = object_record(hfss, cfg.geometry.object)
     _require_vacuum(solid)
@@ -588,7 +589,7 @@ def prepare_and_solve(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sta
         log.info("exit lattice: %d points per incident angle (%s)", lattice.lattice_points, face_geometry.bounds_method)
     if expected_lattice is not None:
         _require_expected_lattice(face_geometry, lattice, expected_lattice)
-    if cfg.output.schema == 2:
+    if cfg.output.schema == 3:
         _require_v2_lattice(face_geometry.cross_section, lattice)
     # Checked (CDX-046): an AEDT that will not save stops the run before the licensed solve, not after it.
     save_project(hfss, "the setup")
@@ -664,7 +665,7 @@ def _column_order_check(cfg: RunConfig, dirs: JobDirs, solved: SolvedContext,
     aedt, pyaedt = solved.versions.get("aedt"), solved.versions.get("pyaedt")
     if reference is None:
         if not is_reference_job(cfg):
-            raise DatasetV2Error(f"schema 2 needs the column-order reference for {cfg.project.dataset_id} at "
+            raise DatasetV2Error(f"schema 3 needs the column-order reference for {cfg.project.dataset_id} at "
                                  f"{float(cfg.solver.frequency_ghz):g} GHz (--column-order-reference JSON; HF-041)")
         raw = {e: extracted[e].waveguide for e in (0, 1)}
         measured = dataset_v2.build_reference(raw, cfg.project.dataset_id, cfg.solver.frequency_ghz, str(dirs.root),
@@ -693,10 +694,10 @@ def extract_and_write(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sol
     """Extract every polarization into memory, check, then write the CSVs, the manifest and the sidecar.
 
     Order (HF-052): both polarizations are extracted and checked for finite values; under
-    schema 2 the column-order reference is measured (the reference job) or validated (every other job), the 2.0
+    schema 3 the column-order reference is measured (the reference job) or validated (every other job), the 3.0
     tables and sidecar blocks are built (``dataset_v2.build``); then the pairing and lattice checks. Only then is
     anything written, so a failure leaves no CSV, manifest or sidecar. Schema 1 writes the 1.0 tables and sidecar
-    exactly as before. ``reexport`` (schema 2 only) is the --from-solved provenance for the sidecar; ``t_start`` is
+    exactly as before. ``reexport`` (schema 3 only) is the --from-solved provenance for the sidecar; ``t_start`` is
     the job's start on ``time.perf_counter``. ``environment`` is the code checkout's state, which the caller read
     before the session: this runs after the licensed solve, so it never reads git itself. ``session``'s records go
     into the manifest, and its ``before_write`` runs after the last AEDT call (HF-057). ``plan_record`` (plan mode)
@@ -710,9 +711,9 @@ def extract_and_write(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sol
     stop.mark_stage("extraction")
     schema = cfg.output.schema
     if schema == 1 and reexport is not None:
-        raise ValueError("a re-export record applies to schema 2 only; this run writes schema 1")
+        raise ValueError("a re-export record applies to schema 3 only; this run writes schema 1")
     check_before_aedt(cfg, reference)   # pure; repeated here for callers that did not come through run_job
-    if schema == 2:
+    if schema == 3:
         _require_v2_exit_face(cfg, solved)   # every path in, a --from-solved context included
     ctx = solved.ctx
     freq = cfg.solver.frequency_ghz
@@ -723,7 +724,7 @@ def extract_and_write(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sol
 
     with aedt_messages_on_error(hfss, set(solved.messages)):
         for ephi in cfg.output.polarizations:
-            if schema == 2:
+            if schema == 3:
                 abs_w, flux_w = evaluate_exit_powers(hfss, ctx, ephi)
                 waveguide = extract_waveguide(hfss, ctx, ephi, solved.face_geometry, rim_log,
                                               exit_powers=(abs_w, flux_w))
@@ -753,12 +754,12 @@ def extract_and_write(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sol
 
     result = None
     evidence = None
-    if schema == 2:
+    if schema == 3:
         order_check, reference, evidence = _column_order_check(cfg, dirs, solved, extracted, reference,
                                                                environment.commit)
         modes = modes_record_v2(solved.face_geometry.cross_section)
         if modes is None:
-            raise DatasetV2Error(f"schema 2 has no modes for a {solved.face_geometry.cross_section['shape']!r} "
+            raise DatasetV2Error(f"schema 3 has no modes for a {solved.face_geometry.cross_section['shape']!r} "
                                  "cross-section")
         result = dataset_v2.build(
             extracted, grid=solved.lattice, cross_section=solved.face_geometry.cross_section,
@@ -832,8 +833,8 @@ def extract_and_write(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sol
                           "band_rel": RIM_BAND_REL, "per_key": rim_log} if rim_log else None}
     extra: dict[str, Any] = {}
     if result is not None:
-        # Fresh pre-clamp powers (manifest-only provenance; reexport_check derives the dark flags from them), and the
-        # diagnostics that are not sidecar fields.
+        # Both measured powers per key, as measured (manifest-only provenance; the re-export check compares them), and
+        # the diagnostics that are not sidecar fields (OR-062).
         exit_field["raw_powers_per_key"] = result.raw_powers_per_key
         extra["transmittance_checks"] = {"flux_over_abs_re_s": result.flux_over_abs_re_s,
                                          "rho_per_key": result.rho_per_key}
@@ -888,18 +889,18 @@ def extract_and_write(cfg: RunConfig, dirs: JobDirs, job_id: str, hfss: Any, sol
     if result is None:
         record = build_dataset_record(written, manifest_sha, files)
     else:
-        record = build_dataset_record_v2(written, manifest_sha, files, result.blocks, reexport)
+        record = build_dataset_record_v3(written, manifest_sha, files, result.blocks, reexport)
     write_json(dirs.root / dataset_record_name(dataset_id, freq), record)
     log.info("wrote the schema-%d sidecar %s", schema, dataset_record_name(dataset_id, freq))
     return manifest_path
 
 
-# --- --from-solved: a fresh schema-2 extraction on a copy of a solved job, no solve (HF-050) ------------------------
+# --- --from-solved: a fresh schema-3 extraction on a copy of a solved job, no solve (HF-050, OR-062) ---------------
 
 @dataclass(frozen=True)
 class SourceJob:
     """A finished job to re-export: its directory, its manifest exactly as read (never modified), the run
-    configuration built from that manifest's ``config`` block with ``output.schema`` set to 2, its solved project
+    configuration built from that manifest's ``config`` block with ``output.schema`` set to 3, its solved project
     and ``.aedtresults`` folder, and the manifest's sha256."""
 
     job_dir: Path
@@ -959,7 +960,8 @@ def load_source_job(job_dir: Path) -> SourceJob:
     """Read and check a finished job for --from-solved, without changing it: its ``manifest.json``, its solved
     project (``project/<name>.aedt``, the manifest's ``job_copy``) and that project's ``.aedtresults`` folder must
     exist. The configuration is a deep copy of the manifest's ``config`` block with
-    ``output.schema`` = 2, whether the source recorded 1 or nothing (HF-050); every other setting is the source's.
+    ``output.schema`` = 3 set before it is parsed, whatever the source recorded (OR-062, HF-050), and the acceptance
+    ``reexport_check`` against this job; every other setting is the source's.
     The job must sit in its dataset folder, where the fresh job goes."""
     job_dir = Path(os.path.abspath(job_dir))
     manifest_path = job_dir / "manifest.json"
@@ -980,7 +982,7 @@ def load_source_job(job_dir: Path) -> SourceJob:
         raise ValueError(f"{manifest_path} has no config block")
     raw = copy.deepcopy(dict(raw))
     output = raw.get("output")
-    raw["output"] = {**(output if isinstance(output, Mapping) else {}), "schema": 2}
+    raw["output"] = {**(output if isinstance(output, Mapping) else {}), "schema": 3}
     # A re-export is judged against its source, whatever the source recorded (a source made before CDX-039 records
     # nothing); the fresh manifest records it, equal to the sidecar's provenance.reexport.source_job.
     raw["acceptance"] = {"kind": "reexport_check", "reference_job": str(job_dir)}
@@ -1133,7 +1135,7 @@ def prepare_from_solved(source: SourceJob, dirs: JobDirs, job_id: str, hfss: Any
 def run_from_solved(source: SourceJob, dirs: JobDirs, job_id: str, reference: dict | None = None, *,
                     aedt_temp: tempdir.TempSettings | None = None, launch_timeout_s: float = DEFAULT_LAUNCH_TIMEOUT_S,
                     environment: EnvironmentState | None = None) -> Path:
-    """--from-solved: copy the source's solved project and results, open the copy, extract and write schema 2 with
+    """--from-solved: copy the source's solved project and results, open the copy, extract and write schema 3 with
     no solve. The convergence tables are exported fresh from the opened design and qualified against the source's
     target (CDX-025); the sidecar records ``provenance.reexport`` and the manifest ``solver.reused_solution``.
     ``aedt_temp``, ``launch_timeout_s`` and ``environment`` as for ``run_job`` (HF-057)."""
@@ -1218,7 +1220,7 @@ def _main_from_solved(args: argparse.Namespace, cleanup: ExitStack) -> int:
     _ending.job_root = dirs.root
     cleanup.callback(_setup_logging(dirs.logs / "run.log", args.log_level))
     write_json(dirs.root / "effective_config.json", config_to_dict(source.config))
-    log.info("job %s -> %s: schema-2 re-export of %s, no solve", args.job_id, dirs.root, source.job_dir)
+    log.info("job %s -> %s: schema-3 re-export of %s, no solve", args.job_id, dirs.root, source.job_dir)
     log.info(_guard_log_line(guard))
     (log.warning if environment.dirty else log.info)(_environment_log_line(environment))
     if reference is not None:
@@ -1377,8 +1379,8 @@ def _main_config(args: argparse.Namespace, cleanup: ExitStack) -> int:
     reference = None
     try:
         if args.column_order_reference is not None:
-            if cfg.output.schema != 2:
-                raise ValueError(f"--column-order-reference applies to schema 2 only; {args.config} writes schema "
+            if cfg.output.schema != 3:
+                raise ValueError(f"--column-order-reference applies to schema 3 only; {args.config} writes schema "
                                  f"{cfg.output.schema}")
             reference = load_reference(args.column_order_reference)
         check_before_aedt(cfg, reference)

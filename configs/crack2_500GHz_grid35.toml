@@ -1,7 +1,7 @@
 # The 35-key incidence grid of OR-036 (Rohan, 2026-10-19) for crack2 at 500 GHz, HPC step 10: theta 90 to 180 deg in
 # 15 deg steps and phi 0 to 90 deg in 22.5 deg steps, both in the crack-local frame, so every key is reachable.
 # Derived from crack2_500GHz_reference_tight.toml (MaxDeltaE 0.005, up to 20 passes): only those six [excitation]
-# lines, schema = 2 in [output] and the [acceptance] table differ (tests/test_config.py pins that). Run it with
+# lines, schema = 3 in [output] and the [acceptance] table differ (tests/test_config.py pins that). Run it with
 # --column-order-reference, the file crack1's 35-key job keeps as scratch/column_order_reference.json (HF-041).
 
 [project]
@@ -55,7 +55,7 @@ resolution_mm = [0.0, 0.1, 0.001]
 root = "/home/rshenoy/BBRSim/outputs"
 polarizations = [0, 1]
 export_timeout_s = 300.0
-schema = 2
+schema = 3
 
 [acceptance]
 kind = "grid_acceptance"
