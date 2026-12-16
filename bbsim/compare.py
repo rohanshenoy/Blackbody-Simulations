@@ -25,8 +25,9 @@ must hold finite numbers (CDX-030): a NaN, an infinity or a non-numeric entry fa
 table, column, row and key, instead of leaving a perfect-match default in a metric. And every 3.0 table must agree with
 its sidecar's records (``dataset_v2.records``): every row at a declared key and every key with rows, one polarization,
 IngoingPower finite and positive, every lit record's OutgoingPower constant within its key and equal to t * IngoingPower
-to ``POWER_REL``, and every dark record's OutgoingPower exactly 0 on every row of its key (OR-038). A contradiction fails
-the comparison, naming key, polarization and value; T is never repaired. Exit fields of a 3.0 table are read by
+to ``POWER_REL``, and every dark record's OutgoingPower exactly 0 on every row of its key (OR-038). Its far-field table
+too holds the directory's one polarization, every row at a declared key and every key with rows (``far_field.records``).
+A contradiction fails the comparison, naming key, polarization and value; T is never repaired. Exit fields of a 3.0 table are read by
 position, never by label (HF-038).
 """
 from __future__ import annotations
@@ -717,6 +718,23 @@ def _compare_waveguide(tables: dict[str, pd.DataFrame], resolved: dict[str, tupl
                                       native_v3=False, dark=flags)
 
 
+def _check_far_records(far: dict[str, pd.DataFrame], resolved: dict[str, tuple], dirs: dict[str, Path]) -> Check:
+    """A 3.0 side's far-field table against its sidecar, over the whole table before any key selection (OR-062): one
+    polarization, the directory's, and every row at a declared key with every declared key holding rows."""
+    problems, found = [], []
+    for label, (_, sidecar, path) in resolved.items():
+        where = f"{label} far_field.csv"
+        try:
+            records = _records(sidecar, f"the sidecar {path}")
+            ephi = _ephi_of(far[label], dirs[label], where)
+            _row_index(far[label], records, where)
+        except ComparisonInputError as exc:
+            problems.append(f"{label}: {exc}")
+            continue
+        found.append(f"{label}: {len(records.keys)} keys, Ephi={ephi}")
+    return _listing("far_field.records", problems, "; ".join(found))
+
+
 def compare_datasets(candidate_dir: Path, reference_dir: Path, tol: Tolerances = Tolerances(),
                      keys: list[tuple[float, float]] | None = None) -> ComparisonResult:
     """Compare one dataset directory with another; either may be schema 1.0 or 3.0 (see the module docstring).
@@ -762,6 +780,11 @@ def compare_datasets(candidate_dir: Path, reference_dir: Path, tol: Tolerances =
     if cols.passed:
         finite = _check_finite("far_field.finite", [("candidate far_field.csv", cf), ("reference far_field.csv", rf)])
         checks.append(finite)
+        v3_sides = [label for label in far if versions.get(label) == SCHEMA_3]
+        if finite.passed and v3_sides:
+            records = _check_far_records(far, {label: resolved[label] for label in v3_sides}, dirs)
+            checks.append(records)
+            finite = records
         if finite.passed and keys is not None and not keys:
             checks.append(_no_shared_key("far_field.keys"))
         elif finite.passed:
