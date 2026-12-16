@@ -4,9 +4,11 @@ and the interim schema 2.0.
 Built only from the run manifest as written to disk, so the sidecar cannot disagree with it. Pure:
 no AEDT; scipy is imported only for the schema-1 circular-guide Bessel zeros (the 2.0 and 3.0 paths need none).
 Canonical labels p, l, g (propagation, long, gap) are the Geant4 crack-local x, y, z and equal the exit-CS
-axes X, Y, Z. Schemas 2.0 (the sidecar field list of ledger HF-047 and HF-048) and 3.0 (the 2.0 sidecar without the
-divisor and the field scale) are built from the same shared core as 1.0, so the blocks the schemas have in common
-cannot drift apart.
+axes X, Y, Z. Schemas 2.0 (the sidecar field list of ledger HF-047 and HF-048) and 3.0 are built from the same shared
+core as 1.0, so the blocks the schemas have in common cannot drift apart. In 3.0, T = OutgoingPower / IngoingPower,
+OutgoingPower the integral of |Re S| over the exit face (exactly 0 when dark) and IngoingPower A I; each key's
+``transmittance.per_key`` record holds, per polarization, ``t``, ``dark`` and the measured flux
+``exit_flux_re_s_dot_n_w``; the waveguide table has 15 columns and its exit fields are stored as exported.
 """
 from __future__ import annotations
 
@@ -417,8 +419,9 @@ def build_dataset_record_v2(manifest: Mapping[str, Any], manifest_sha256: str,
 def build_dataset_record_v3(manifest: Mapping[str, Any], manifest_sha256: str,
                             files: Mapping[str, Mapping[str, Any]], blocks: Mapping[str, Any],
                             reexport: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """The schema-3.0 sidecar for one solved frequency (OR-062): the 2.0 sidecar without the divisor and the field
-    scale.
+    """The schema-3.0 sidecar for one solved frequency (OR-062): T = OutgoingPower / IngoingPower with OutgoingPower
+    the integral of |Re S| over the exit face (exactly 0 when dark) and IngoingPower A I, a per-key record per
+    polarization of ``t``, ``dark`` and the measured flux ``exit_flux_re_s_dot_n_w``, and the exit fields as exported.
 
     The 1.0 core (provenance, frames, excitation, far_field, exit_field, symmetry, boundaries, geometry, files)
     with ``exit_field.columns`` the 15 labels, plus the blocks shared with 2.0 (``model``, ``conventions``, the

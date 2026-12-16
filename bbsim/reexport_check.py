@@ -32,7 +32,7 @@ sidecar or a declaration that a manifest or a CSV header contradicts fails befor
 3. Exit field (CDX-026), per key and polarization, by position, both sides as exported (OR-062): every value within
    eps of max |source| over the six slots, with no factor. A source whose six values are all zero needs a record dark
    by the fresh |Re S| (<= 1e-12 A I, OR-038) whose values are exactly zero.
-4. Far field, not rescaled: within eps of the source; a zero source key exactly zero.
+4. Far field, compared as exported, with no factor: within eps of the source; a zero source key exactly zero.
 5. Rim (HF-029, discs only): the source's zero-filled points come back exactly zero and the zero-fill counts match;
    a zero-source record that the fresh sidecar declares dark, all of whose rows are zero, is exempt from the count and
    still comes back exactly zero.
@@ -409,10 +409,11 @@ class _Acceptance:
                 problems.append(f"the {job.label} sidecar {mark}: a converted dataset is not a job the runner wrote, "
                                 f"and is never compared as the {job.label} job")
             elif dataset_v2.version_major(version) == INTERIM_MAJOR:
+                wanted = ("a schema 1.0 or 3.0 job the runner wrote" if job is self.source
+                          else "the schema 3.0 re-export run_frequency --from-solved writes from the source")
                 problems.append(f"the {job.label} sidecar declares {version!r}, the interim 2.x format, which no "
-                                f"checker reads; a dataset converted from 2.x is refused here as well, so no form of "
-                                f"this dataset is the {job.label} job; a 2.x dataset is converted to 3.0 for the other "
-                                f"readers with {CONVERT_COMMAND}")
+                                f"checker reads. The {job.label} job is {wanted}, not a dataset converted from 2.x. "
+                                f"A 2.x dataset is converted to 3.0 with {CONVERT_COMMAND}")
             elif job is self.fresh and dataset_v2.version_major(version) == FRESH_MAJOR:
                 self.fresh_reportable = True
         sv, fv = declared["source"], declared["fresh"]
@@ -762,8 +763,8 @@ class _Acceptance:
                 self._note("far_field", dev, where, self.eps)
                 if not dev <= self.eps:
                     problems.append(f"{where}: |fresh - source| reaches {dev:.3g} of max |source|")
-        return _row("far_field.values", f"stored far field not rescaled (W = 1): |fresh - source| <= {self.eps:g} "
-                    "max |source|, a zero source exactly zero", problems, f"{compared} records")
+        return _row("far_field.values", f"stored far field compared as exported, with no factor: |fresh - source| <= "
+                    f"{self.eps:g} max |source|, a zero source exactly zero", problems, f"{compared} records")
 
     # -- 5. rim ------------------------------------------------------------------------------------------------------
     def _rim_counts(self, job: _Job) -> dict[tuple[int, int], int]:

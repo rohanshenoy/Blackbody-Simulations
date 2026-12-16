@@ -320,11 +320,10 @@ class _Acceptance:
                 problems.append(f"{at} {mark}: a converted dataset is not a job the runner wrote, and is never "
                                 f"accepted as the {job.label} job")
             elif dataset_v2.version_major(version) == INTERIM_MAJOR:
+                made = " (a fresh solve, or a --from-solved re-export)" if job is self.new else ""
                 problems.append(f"{at} declares schema_version {version!r}, the interim 2.x format, which no checker "
-                                f"reads; the {job.label} job must be a schema {major}.x job the runner wrote, and a "
-                                f"dataset converted from 2.x is refused here as well, so no form of this dataset is "
-                                f"the {job.label} job; a 2.x dataset is converted to 3.0 for the other readers with "
-                                f"{CONVERT_COMMAND}")
+                                f"reads. The {job.label} job is a schema {major}.x job the runner wrote{made}, not a "
+                                f"dataset converted from 2.x. A 2.x dataset is converted to 3.0 with {CONVERT_COMMAND}")
             elif dataset_v2.version_major(version) != major:
                 problems.append(f"{at} declares schema_version {version!r}; the {job.label} job must be schema "
                                 f"{major}.x")
