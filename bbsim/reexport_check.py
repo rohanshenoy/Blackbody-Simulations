@@ -1,14 +1,14 @@
-"""Acceptance of a schema-2 re-export against its schema-1 source (HF-050, HF-052; CDX-026).
+"""Acceptance of a schema-3.0 re-export against its schema-1.0 or 3.0 source (HF-050, HF-052; CDX-026; OR-062).
 
 Usage::
 
     python -m bbsim.reexport_check --source JOB --fresh JOB [--poynting JSON]
     python -m bbsim.reexport_check --preflight --source JOB --poynting JSON
 
-``--source`` is a finished schema-1 job; ``--fresh`` is the job ``run_frequency --from-solved`` made from it on a copy
-of its solved project (HF-050). On the HPC this is the gate before the ``_v2`` trees are assembled. Run it from the
-checkout that made the re-export: the embedded column-order reference is checked against this checkout's exporter
-files, as the runner checks it.
+``--source`` is a finished schema-1.0 or 3.0 job; ``--fresh`` is the 3.0 job ``run_frequency --from-solved`` made from
+it on a copy of its solved project (HF-050). On the HPC this is the gate before re-exported trees are assembled. Run it
+from the checkout that made the re-export: the embedded column-order reference is checked against this checkout's
+exporter files, as the runner checks it.
 
 ``--preflight`` runs before the re-export, so that the cluster's ``reexport.sbatch`` refuses
 before any AEDT session starts:
@@ -17,9 +17,11 @@ manifest's excitation lists for both polarizations, each with a finite ``exit.fl
 with the same parser as the ``powers.poynting`` row below (``read_poynting``). It prints ``PREFLIGHT: PASS`` and
 exits 0, or lists the problems, prints ``PREFLIGHT: FAIL <n>`` and exits 2.
 
-Only a declared schema-1 source and a declared schema-2 fresh job are compared. The versions come from each job's
-``*.dataset.json`` sidecar, never from a config without ``output.schema``; any other pair, a missing sidecar or a
-declaration that a manifest or a CSV header contradicts fails before any value is read. Then, in order:
+Only a declared schema-1.0 or 3.0 source and a declared schema-3.0 fresh job are compared, and neither may carry a
+conversion mark (``provenance.converted_from``): a dataset converted from 2.0 is no job the runner wrote. The versions
+come from each job's ``*.dataset.json`` sidecar, never from a config without ``output.schema``. The marks are read
+before any root manifest; a side declaring the interim 2.x is refused, naming the converter; any other pair, a missing
+sidecar or a declaration that a manifest or a CSV header contradicts fails before any value is read. Then, in order:
 
 1. Identity: dataset, frequency, keys, lattice and cross-section; the fresh sidecar's re-export record names this
    source's manifest; every value finite; every exit point (X, Y, Z) equal to 1e-12 m in the same order, and the
@@ -27,22 +29,21 @@ declaration that a manifest or a CSV header contradicts fails before any value i
 2. Column order (HF-041, HF-052): the fresh job's embedded reference is validated as the runner validates it; for
    the crack1 500 GHz reference job its kept raw tables are re-evaluated and the source's raw fields are judged by
    the same rule. Other jobs are not held to an Ex-dominance rule; step 3 compares their slots by position.
-3. Exit field (CDX-026), per key and polarization, by position. A source whose six values are all zero needs a dark
-   record (W = 1, exactly zero fresh values) and no W is fitted; a dark record keeps W = 1 and the source values
-   (OR-038); otherwise the least-squares W must be positive and equal the sidecar's w0 / w1 to 1e-6, and every value
-   lie within eps of max |W source|. Independently of W, sum_i w_i |E_t,i|^2 h_y h_z / (2 eta0) from the fresh Ex and
-   Ey (quadrature weights from the declared grid) must equal OutgoingPower to 1e-6 on every non-dark record.
+3. Exit field (CDX-026), per key and polarization, by position, both sides as exported (OR-062): every value within
+   eps of max |source| over the six slots, with no factor. A source whose six values are all zero needs a record dark
+   by the fresh |Re S| (<= 1e-12 A I, OR-038) whose values are exactly zero.
 4. Far field, not rescaled: within eps of the source; a zero source key exactly zero.
 5. Rim (HF-029, discs only): the source's zero-filled points come back exactly zero and the zero-fill counts match;
-   a zero-source dark record, all of whose rows are zero, is left to step 3.
-6. Powers: the fresh manifest's raw powers complete and finite; the dark flag recomputed (|flux| <= 1e-12 A I);
-   stored OutgoingPower zero on every row where the preserved raw flux is a numerical zero or dark<p> is true, and the
-   raw flux otherwise (OR-038); t_flux = OutgoingPower / (A I);
-   IngoingPower = A I; InterceptFactor constant within each key and equal to c_key, itself recomputed from the
-   declared grid, to 1e-12 (OR-034); the fresh |Re S| equal to the source's OutgoingPower to 1e-4; with
-   ``--poynting`` (step 8b's poynting.json, written by ``diagnose_poynting.py``, archived with the
-   cluster scripts), the raw flux equal to step 8b's ``flux_z_w`` to 1e-4,
-   absolute 1e-12 A I at zero (CDX-009).
+   a zero-source record that the fresh sidecar declares dark, all of whose rows are zero, is exempt from the count and
+   still comes back exactly zero.
+6. Powers (OR-062, OR-038): the fresh manifest's raw powers (signed flux and |Re S|) complete and finite, the fresh
+   sidecar's flux equal to them, and for a 3.0 source its manifest's raw powers likewise; the sidecar's dark flags
+   equal to |Re S| <= 1e-12 A I; stored OutgoingPower exactly 0 on every row of a record dark by |Re S| and equal to
+   |Re S| otherwise; the sidecar's t equal to OutgoingPower / IngoingPower (``compare.key_power_problems``);
+   IngoingPower = A I; the fresh |Re S| equal to the source's OutgoingPower (1.0 source) or its manifest's |Re S|
+   (3.0 source, dark keys included) to 1e-4; with ``--poynting`` (step 8b's poynting.json, written by
+   ``diagnose_poynting.py``, archived with the cluster scripts), the raw flux equal to step 8b's ``flux_z_w`` to
+   1e-4. Both comparisons take an absolute 1e-12 A I at zero (CDX-009).
 7. Convergence (CDX-025): the source's saved tables re-qualified at its recorded target; both polarizations must
    qualify and agree field by field with the fresh qualification, and with the source manifest's record if it has one.
 8. Binding (CDX-038): every file the rows read was read through one ``acceptance_gate.InputCapture``, which hashed
@@ -52,12 +53,15 @@ declaration that a manifest or a CSV header contradicts fails before any value i
    or required evidence that is missing, fails the row. The report's ``binding`` holds those digests, which assembly
    checks against the files before copying them.
 
-Missing, malformed or non-finite input fails the row that needs it; nothing is compared with NaN. Every row, the
-largest deviations, the binding and the verdict go to ``<fresh>/reexport_check.json``, written after the table is printed and
-only into a fresh job whose sidecar declares schema 2.x, so a swapped --source/--fresh never writes into a schema-1
-source; a report that cannot be written is named on its own ``report:`` line and fails the run, without a traceback.
-The printed table ends in ``REEXPORT: PASS`` or ``REEXPORT: FAIL <n>`` (n failing rows, the report counted). Exit
-code 0 on PASS, 1 on FAIL, 2 when a job directory or the --poynting file is missing.
+The rows are ``ROW_ORDER``; ``required_rows()`` names those every passing report holds at fail severity (the raw
+column-order tables, the rim and the --poynting comparison are info when they do not apply). Missing, malformed or
+non-finite input fails the row that needs it; nothing is compared with NaN. Every row, the largest deviations, the
+binding and the verdict go to ``<fresh>/reexport_check.json``, written after the table is printed and only into a
+fresh job whose sidecar declares schema 3.x and carries no conversion mark, so a swapped --source/--fresh never writes
+into a schema-1 source and nothing is written into a converted dataset; a report that cannot be written is named on its
+own ``report:`` line and fails the run, without a traceback. The printed table ends in ``REEXPORT: PASS`` or
+``REEXPORT: FAIL <n>`` (n failing rows, the report counted). Exit code 0 on PASS, 1 on FAIL, 2 when a job directory or
+the --poynting file is missing.
 """
 from __future__ import annotations
 
@@ -72,7 +76,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from bbsim import acceptance_gate, dataset_v2, schema
+from bbsim import acceptance_gate, compare, dataset_v2, schema
 from bbsim.acceptance_rows import RowVerdicts, guard
 from bbsim.acceptance_rows import Refused as _Refused
 from bbsim.acceptance_rows import at_key as _where
@@ -86,48 +90,78 @@ from bbsim.acceptance_rows import row as _row
 from bbsim.acceptance_rows import strict_records as _strict
 from bbsim.compare import Check
 from bbsim.convergence import qualify
-from bbsim.dataset_v2 import key_text
+from bbsim.dataset_v2 import CONVERT_COMMAND, key_text
 from bbsim.extract import ExitGrid
 from bbsim.manifest import REPO_ROOT, sha256_file, write_json
 from bbsim.naming import dataset_dir_name
 
 REPORT_NAME = "reexport_check.json"
-FRESH_MAJOR = "2"          # the report goes only into a fresh job whose sidecar declares this schema major
-SOURCE_SCHEMA = "1.0"
-FRESH_SCHEMA = "2.0"
-SUPPORTED = f"a schema {SOURCE_SCHEMA!r} source re-exported as schema {FRESH_SCHEMA!r}"
+SOURCE_SCHEMAS = ("1.0", "3.0")
+FRESH_SCHEMA = "3.0"
+FRESH_MAJOR = "3"          # the report goes only into an unconverted fresh job whose sidecar declares this major
+INTERIM_MAJOR = "2"        # read by no checker: converted to 3.0 first (OR-062)
+SUPPORTED = (f"a schema {' or '.join(repr(v) for v in SOURCE_SCHEMAS)} source re-exported as schema "
+             f"{FRESH_SCHEMA!r}, neither converted from 2.0")
+# Per declared version: the integer config.py records in config.output.schema, and the waveguide.csv header.
+DECLARES = {"1.0": (1, tuple(schema.WAVEGUIDE_COLUMNS)), "3.0": (3, dataset_v2.WAVEGUIDE_COLUMNS_V3)}
 
-EPS = 1e-6                 # field match: |fresh - W source| <= EPS * max |W source| (CDX-026)
-SCALE_REL = 1e-6           # least-squares W against the sidecar's w0 / w1
-NORMALIZATION_REL = 1e-6   # the fields' weighted tangential integral against OutgoingPower
-INTERCEPT_REL = 1e-12      # InterceptFactor and the sidecar's c_k against c_key recomputed from the grid (OR-034)
-ABS_RE_S_REL = 1e-4        # fresh |Re S| against the source's OutgoingPower, as step 8b compared them
+EPS = 1e-6                 # field match: |fresh - source| <= EPS * max |source| (CDX-026)
+ABS_RE_S_REL = 1e-4        # fresh |Re S| against the source's, as step 8b compared them
 POYNTING_REL = 1e-4        # fresh raw flux against step 8b's flux_z_w
-STORED_REL = 1e-12         # a stored OutgoingPower, t_flux, IngoingPower or |Re S| against the value it records
+STORED_REL = 1e-12         # a stored OutgoingPower, IngoingPower or flux against the value it records
 COORD_M = 1e-12            # exit points, source against fresh: BBRsim pairs rows to this
 KEY_DEG = dataset_v2.KEY_TOL_DEG
 DARK_REL = dataset_v2.DARK_REL
 
-_WG = {name: i for i, name in enumerate(schema.WAVEGUIDE_COLUMNS_V2)}   # positions 0-8 are the same in 1.0
+ROW_ORDER = ["schema.declared", "identity.dataset", "identity.finite", "identity.points", "column_order.reference",
+             "column_order.raw_tables", "exit_field.dark", "exit_field.values", "far_field.values", "rim.zero_fill",
+             "powers.raw_records", "powers.dark", "powers.outgoing", "powers.t", "powers.ingoing", "powers.abs_re_s",
+             "powers.poynting", "convergence", "binding.inputs"]
+# Rows that are info when they do not apply: the raw tables off the reference job, the rim off a disc, --poynting
+# not given.
+CONDITIONAL_ROWS = ("column_order.raw_tables", "rim.zero_fill", "powers.poynting")
+
+_WG = {name: i for i, name in enumerate(dataset_v2.WAVEGUIDE_COLUMNS_V3)}   # positions 0-8 are the same in 1.0
 _FF = {name: i for i, name in enumerate(schema.FAR_FIELD_COLUMNS)}
 FIELDS = schema.EXIT_FIELD_SLOTS                                        # the six stored exit-field slots
 FAR_VALUES = slice(_FF["rEphi_real"], _FF["rEtheta_imag"] + 1)          # the four far-field values
-OUTGOING, INGOING, INTERCEPT = _WG["OutgoingPower"], _WG["IngoingPower"], _WG[schema.INTERCEPT_FACTOR]
+OUTGOING, INGOING = _WG["OutgoingPower"], _WG["IngoingPower"]
 XYZ = slice(_WG["X"], _WG["Z"] + 1)
 QUALIFICATION_FIELDS = ("achieved", "target", "passes_completed", "max_passes", "converged", "qualified", "reasons")
-EXIT_ROWS = ("exit_field.dark", "exit_field.scale", "exit_field.values", "exit_field.normalization")
+EXIT_ROWS = ("exit_field.dark", "exit_field.values")
 
 _MISSING = object()
 
 
 def tolerances(eps: float = EPS) -> dict[str, float]:
     """The tolerances a report records, and assembly expects (``acceptance_gate.expected_tolerances``)."""
-    return {"eps": eps, "scale_rel": SCALE_REL, "normalization_rel": NORMALIZATION_REL,
-            "intercept_rel": INTERCEPT_REL, "abs_re_s_rel": ABS_RE_S_REL, "poynting_rel": POYNTING_REL,
-            "stored_rel": STORED_REL, "coord_m": COORD_M, "key_deg": KEY_DEG, "dark_rel": DARK_REL}
+    return {"eps": eps, "abs_re_s_rel": ABS_RE_S_REL, "poynting_rel": POYNTING_REL, "stored_rel": STORED_REL,
+            "coord_m": COORD_M, "key_deg": KEY_DEG, "dark_rel": DARK_REL}
+
+
+def required_rows() -> dict[str, str]:
+    """The rows every passing 3.0 re-export report holds, by name, at their severity (fail): ``ROW_ORDER`` but the
+    conditional rows, which are info when they do not apply (``acceptance_gate.expected_rows``)."""
+    return {name: "fail" for name in ROW_ORDER if name not in CONDITIONAL_ROWS}
 
 
 # --- small helpers ---------------------------------------------------------------------------------------------------
+
+def _major(version: object) -> str | None:
+    return version.split(".")[0] if isinstance(version, str) else None
+
+
+def _conversion_mark(sidecar: Mapping) -> str | None:
+    """Why ``sidecar`` carries a conversion mark (``provenance.converted_from``, or a provenance that cannot be read
+    for one), or None when it carries none."""
+    try:
+        mark = dataset_v2.converted_from(sidecar)
+    except dataset_v2.DatasetV2Error as exc:
+        return f"has a conversion mark that cannot be read ({exc})"
+    if mark is None:
+        return None
+    return f"carries provenance.converted_from (converted from schema_version {mark.get('schema_version')!r})"
+
 
 def _integer(value: object, where: str) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
@@ -167,7 +201,7 @@ class ReexportResult(RowVerdicts):
     checks: list[Check]
     largest_deviation: dict[str, dict[str, Any]]
     tolerances: dict[str, float]
-    report_target: str | None = None   # <fresh>/reexport_check.json for a declared schema-2 fresh job, else None
+    report_target: str | None = None   # <fresh>/reexport_check.json for a declared, unconverted 3.x job, else None
     report: str | None = None          # the JSON written (``write_report``)
     report_error: str | None = None    # why it could not be written
     binding: dict | None = None        # acceptance_gate.binding_block over the bytes the rows read (CDX-038)
@@ -198,8 +232,8 @@ class ReexportResult(RowVerdicts):
         elif self.report_error:
             report = f"report: {self.report_error}"
         else:
-            report = ("report: not written (the fresh job's sidecar does not declare schema 2.x; a schema-1 source "
-                      "is never written)")
+            report = ("report: not written (the fresh job's sidecar does not declare schema 3.x, or carries a "
+                      "conversion mark; a schema-1 source or a converted dataset is never written)")
         return "\n".join(["", report, "", self.verdict])
 
     def format_rows(self) -> str:
@@ -252,6 +286,7 @@ class _Acceptance:
         self.shape: str | None = None
         self.tables_ok = False
         self.aligned = False
+        self.fresh_reportable = False     # an unconverted fresh job declaring schema 3.x: the report may go there
         self.rows: dict[int, list[np.ndarray]] = {}
         self.ff_rows: dict[int, list[np.ndarray]] = {}
         self._cache: dict[str, tuple[Any, BaseException | None]] = {}
@@ -304,10 +339,9 @@ class _Acceptance:
         checks += self._needs(["far_field.values"], lambda: [self._far_field()], aligned=True)
         checks += self._needs(["rim.zero_fill"], lambda: [self._rim()], aligned=True)
         checks += self._needs(["powers.raw_records"], lambda: [self._raw_records()], keys=True)
-        for name, step in (("powers.dark", self._dark), ("powers.outgoing", self._outgoing),
-                           ("powers.t_flux", self._t_flux), ("powers.ingoing", self._ingoing),
-                           ("powers.intercept_factor", self._intercept_constant), ("powers.c_key", self._c_key),
-                           ("powers.abs_re_s", self._abs_re_s), ("powers.poynting", self._poynting)):
+        for name, step in (("powers.dark", self._dark), ("powers.outgoing", self._outgoing), ("powers.t", self._t),
+                           ("powers.ingoing", self._ingoing), ("powers.abs_re_s", self._abs_re_s),
+                           ("powers.poynting", self._poynting)):
             checks += self._needs([name], lambda step=step: [step()], aligned=True)
         checks += self._guard(["convergence"], lambda: [self._convergence()])
         checks += self._guard(["binding.inputs"], lambda: [self._binding_inputs()])
@@ -346,9 +380,9 @@ class _Acceptance:
 
     def _contradictions(self) -> list[str]:
         problems: list[str] = []
-        for job, number, columns in ((self.source, 1, schema.WAVEGUIDE_COLUMNS),
-                                     (self.fresh, 2, schema.WAVEGUIDE_COLUMNS_V2)):
+        for job in (self.source, self.fresh):
             version = job.sidecar["schema_version"]
+            number, columns = DECLARES[version]
             try:
                 job.manifest = _read_json(job.root / "manifest.json", f"the {job.label} manifest",
                                           read_text=self.inputs.read_text)
@@ -356,13 +390,11 @@ class _Acceptance:
                 problems.append(str(exc))
                 continue
             recorded = _get(job.manifest, "config", "output", "schema", where="", default=None)
-            declares = type(recorded) is int and recorded == number      # config.py records the integer 1 or 2
-            if job is self.fresh and not declares:
-                problems.append(f"the fresh manifest's config.output.schema is {recorded!r}, which contradicts its "
-                                f"{version!r} sidecar (a schema-2 run records 2)")
-            if job is self.source and recorded is not None and not declares:
-                problems.append(f"the source manifest's config.output.schema is {recorded!r}, which contradicts its "
-                                f"{version!r} sidecar")
+            declares = type(recorded) is int and recorded == number      # config.py records the integer 1 or 3
+            # Only a schema-1 source may predate output.schema (the 2025 R2 jobs); a 3.0 job always records 3.
+            if not declares and (job is self.fresh or recorded is not None or number != 1):
+                problems.append(f"the {job.label} manifest's config.output.schema is {recorded!r}, which contradicts "
+                                f"its {version!r} sidecar (a schema-{number} run records {number})")
             if _get(job.sidecar, "exit_field", "columns", where="", default=None) != list(columns):
                 problems.append(f"the {job.label} sidecar's exit_field.columns are not the {version} waveguide columns")
             if _get(job.sidecar, "far_field", "columns", where="", default=None) != list(schema.FAR_FIELD_COLUMNS):
@@ -382,12 +414,26 @@ class _Acceptance:
 
     def _schemas(self) -> Check:
         problems: list[str] = []
-        declared = {job.label: self._declaration(job, problems) for job in (self.source, self.fresh)}
+        declared: dict[str, object] = {}
+        for job in (self.source, self.fresh):
+            version = declared[job.label] = self._declaration(job, problems)
+            if not job.sidecar:
+                continue
+            # The conversion mark first, before any root manifest is looked for: a converted dataset has none (OR-062).
+            mark = _conversion_mark(job.sidecar)
+            if mark is not None:
+                problems.append(f"the {job.label} sidecar {mark}: a converted dataset is not a job the runner wrote, "
+                                f"and is never compared as the {job.label} job")
+            elif _major(version) == INTERIM_MAJOR:
+                problems.append(f"the {job.label} sidecar declares {version!r}, the interim 2.x format, which no "
+                                f"checker reads: convert the dataset to 3.0 first with {CONVERT_COMMAND}")
+            elif job is self.fresh and _major(version) == FRESH_MAJOR:
+                self.fresh_reportable = True
         sv, fv = declared["source"], declared["fresh"]
-        if (sv, fv) != (SOURCE_SCHEMA, FRESH_SCHEMA):
+        if sv not in SOURCE_SCHEMAS or fv != FRESH_SCHEMA:
             problems.insert(0, f"source declares {sv!r}, fresh declares {fv!r}: the supported comparison is "
                                f"{SUPPORTED}")
-        else:
+        if not problems:
             problems += self._contradictions()
         detail = "; ".join(problems) if problems else (f"source {sv!r} -> fresh {fv!r} from their sidecars; "
                                                        "manifests and CSV headers agree")
@@ -666,111 +712,47 @@ class _Acceptance:
         return _row("column_order.raw_tables", rule, problems, "; ".join(notes), {"source_cases": cases})
 
     # -- 3. exit field -----------------------------------------------------------------------------------------------
-    def _scale_records(self) -> dict[int, tuple[dict[int, float], dict[int, bool]]]:
-        def parse() -> dict[int, tuple[dict[int, float], dict[int, bool]]]:
-            where = "the fresh sidecar's exit_field.scale.per_key"
-            found = _strict(_get(self.fresh.sidecar, "exit_field", "scale", "per_key", where="the fresh sidecar"),
-                            self.keys, where)
-            out = {}
-            for k, record in found.items():
-                at = f"{where} at {key_text(self.keys[k])}"
-                w = {e: _number(record.get(f"w{e}"), f"{at}: w{e}") for e in (0, 1)}
-                dark = {}
-                for e in (0, 1):
-                    flag = record.get(f"dark{e}")
-                    if not isinstance(flag, bool):
-                        raise _Refused(f"{at}: dark{e} must be true or false, got {flag!r}")
-                    dark[e] = flag
-                out[k] = (w, dark)
-            return out
-        return self._cached("scale", parse)
-
     def _exit_field(self) -> list[Check]:
-        scale = self._scale_records()
-        dark_fail, scale_fail, value_fail, norm_fail = [], [], [], []
-        dark_records, zero_sources, fitted = [], [], []
-        n_normalized = 0
-        h_y, h_z = self.h_m
+        raw, _ = self._raw_powers(self.fresh)
+        ai = self._ai()
+        dark_fail, value_fail = [], []
+        dark_records, zero_sources = [], []
+        compared = 0
         for ephi in (0, 1):
             src, fresh = self.source.waveguide[ephi], self.fresh.waveguide[ephi]
             for k, key in enumerate(self.keys):
                 where = _where(ephi, key)
                 r = self.rows[ephi][k]
                 s, f = src[r, FIELDS], fresh[r, FIELDS]
-                w_side, dark = scale[k][0][ephi], scale[k][1][ephi]
+                powers = raw.get((ephi, k))
+                dark = None if powers is None else dataset_v2.is_dark(powers[1], ai)
+                if dark:
+                    dark_records.append([ephi, *key])
                 s_max = float(np.max(np.abs(s)))
                 if s_max == 0.0:
-                    # Nothing to fit W against: the record must be dark, W = 1 and the fresh values exactly zero.
+                    # No scale to compare against: the record must be dark by the fresh |Re S| and exactly zero.
                     zero_sources.append([ephi, *key])
-                    if not dark:
-                        dark_fail.append(f"{where}: the source's six exit-field columns are all zero, so no W can be "
-                                         f"fitted and the record must be dark, but dark{ephi} is false")
-                    if w_side != 1.0:
-                        dark_fail.append(f"{where}: a zero source needs W = 1, the sidecar has w{ephi} = {w_side!r}")
+                    if dark is False:
+                        dark_fail.append(f"{where}: the source's six exit-field columns are all zero, so the record "
+                                         f"must be dark, but the fresh |Re S| {powers[1]!r} W is above "
+                                         f"{DARK_REL:g} A I")
                     if np.any(f != 0.0):
                         dark_fail.append(f"{where}: a zero source must come back exactly zero; the largest fresh "
                                          f"|value| is {float(np.max(np.abs(f)))!r}")
-                elif dark:
-                    dark_records.append([ephi, *key])
-                    if w_side != 1.0:
-                        dark_fail.append(f"{where}: a dark record keeps W = 1, the sidecar has w{ephi} = {w_side!r}")
-                    dev = float(np.max(np.abs(f - s))) / s_max
-                    self._note("exit_field", dev, where, self.eps)
-                    if not dev <= self.eps:
-                        dark_fail.append(f"{where}: a dark record keeps the source values, but they differ by "
-                                         f"{dev:.3g} of max |source| (limit {self.eps:g})")
-                else:
-                    fitted.append([ephi, *key])
-                    w_fit = float(np.sum(f * s) / np.sum(s * s))
-                    if not (math.isfinite(w_fit) and w_fit > 0.0):
-                        scale_fail.append(f"{where}: the least-squares W is {w_fit:.9g}, not positive: a sign flip "
-                                          "or a negative scale")
-                    rel = _relative(w_fit, w_side)
-                    self._note("scale_w", rel, where, SCALE_REL)
-                    if math.isfinite(w_fit) and w_fit > 0.0 and not (w_side > 0.0 and rel <= SCALE_REL):
-                        scale_fail.append(f"{where}: fitted W {w_fit:.12g} against the sidecar's w{ephi} = "
-                                          f"{w_side!r} (relative difference {rel:.3g})")
-                    ws = w_fit * s
-                    ws_max = float(np.max(np.abs(ws)))
-                    dev = float(np.max(np.abs(f - ws))) / ws_max if ws_max > 0.0 else math.inf
-                    self._note("exit_field", dev, where, self.eps)
-                    if not dev <= self.eps:
-                        value_fail.append(f"{where}: |fresh - W source| reaches {dev:.3g} of max |W source| "
-                                          f"(W = {w_fit:.9g})")
-                if not dark:
-                    # Independent of W: the declared normalization integral of the stored Ex, Ey (HF-040).
-                    n_normalized += 1
-                    try:
-                        weights = (dataset_v2.node_weights(fresh[r, _WG["Y"]], fresh[r, _WG["Z"]], self.grid)
-                                   if self.shape == "rectangle" else np.ones(r.size))
-                    except dataset_v2.DatasetV2Error as exc:
-                        norm_fail.append(f"{where}: {exc}")
-                        continue
-                    e_t = dataset_v2.tangential(f)
-                    p_fields = float(np.sum(weights * np.sum(np.abs(e_t) ** 2, axis=1))) * h_y * h_z / (2.0 * dataset_v2.ETA0)
-                    out = float(fresh[r[0], OUTGOING])
-                    if not (math.isfinite(p_fields) and p_fields > 0.0 and out > 0.0):
-                        norm_fail.append(f"{where}: a non-dark record needs a positive field integral and "
-                                         f"OutgoingPower, got {p_fields!r} W and {out!r} W")
-                        continue
-                    rel = _relative(p_fields, out)
-                    self._note("normalization", rel, where, NORMALIZATION_REL)
-                    if not rel <= NORMALIZATION_REL:
-                        norm_fail.append(f"{where}: the field integral {p_fields!r} W against OutgoingPower {out!r} W "
-                                         f"(relative difference {rel:.3g})")
-        n_fitted = len(fitted)
+                    continue
+                compared += 1
+                dev = float(np.max(np.abs(f - s))) / s_max
+                self._note("exit_field", dev, where, self.eps)
+                if not dev <= self.eps:
+                    value_fail.append(f"{where}: |fresh - source| reaches {dev:.3g} of max |source| (limit "
+                                      f"{self.eps:g})")
         return [
-            _row("exit_field.dark", f"dark records keep W = 1 and the source values within eps = {self.eps:g}; a zero "
-                 "source needs a dark record and comes back exactly zero (OR-038)", dark_fail,
-                 f"{len(dark_records)} dark records, {len(zero_sources)} zero sources",
+            _row("exit_field.dark", f"a source whose six exit-field columns are all zero needs a record dark by the "
+                 f"fresh |Re S| (<= {DARK_REL:g} A I) whose values are exactly zero (OR-038, OR-062)", dark_fail,
+                 f"{len(dark_records)} records dark by |Re S|, {len(zero_sources)} zero sources{self._unchecked(raw)}",
                  {"dark_records": dark_records, "zero_source_records": zero_sources}),
-            _row("exit_field.scale", f"least-squares W > 0 and equal to the sidecar's w0 / w1 to {SCALE_REL:g}",
-                 scale_fail, f"{n_fitted} records", {"fitted": fitted}),
-            _row("exit_field.values", f"|fresh - W source| <= {self.eps:g} max |W source| over the six slots, by "
-                 "position (CDX-026)", value_fail, f"{n_fitted} records"),
-            _row("exit_field.normalization", f"sum w |E_t|^2 h_y h_z / (2 eta0) from the fresh Ex, Ey equals "
-                 f"OutgoingPower to {NORMALIZATION_REL:g} on every non-dark record (HF-040)", norm_fail,
-                 f"{n_normalized} non-dark records"),
+            _row("exit_field.values", f"|fresh - source| <= {self.eps:g} max |source| over the six slots, by position, "
+                 "both as exported with no factor (CDX-026, OR-062)", value_fail, f"{compared} records"),
         ]
 
     # -- 4. far field ------------------------------------------------------------------------------------------------
@@ -816,7 +798,7 @@ class _Acceptance:
         if self.shape != "disc":
             return Check("rim.zero_fill", True, "info", f"a {self.shape}: the rim rule (HF-029) applies to discs only")
         source_counts, fresh_counts = self._rim_counts(self.source), self._rim_counts(self.fresh)
-        scale = self._scale_records()
+        records, order = self._fresh_records()
         problems: list[str] = []
         totals = {"0": 0, "1": 0}
         exempt = []
@@ -829,24 +811,25 @@ class _Acceptance:
                     problems.append(f"{where}: the fresh job zero-filled {fresh_counts[(ephi, k)]} points, the "
                                     f"source {source_counts[(ephi, k)]}")
                 zero = np.all(src[r, FIELDS] == 0.0, axis=1)
-                if zero.all() and scale[k][1][ephi]:
-                    # A zero-source dark record: every row is zero, so the all-zero rows cannot tell the zero-filled
-                    # points apart; exit_field.dark holds the whole fresh record to exactly zero.
+                if zero.all() and records.dark[ephi][order[k]]:
+                    # A zero-source record the fresh sidecar declares dark: every row is zero, so the all-zero rows
+                    # cannot tell the zero-filled points apart and are not counted; they still come back exactly zero.
                     exempt.append([ephi, *key])
-                    continue
-                n = int(zero.sum())
-                totals[str(ephi)] += n
-                if n != source_counts[(ephi, k)]:
-                    problems.append(f"{where}: the source holds {n} all-zero exit points, its manifest records "
-                                    f"{source_counts[(ephi, k)]} zero-filled points")
+                else:
+                    n = int(zero.sum())
+                    totals[str(ephi)] += n
+                    if n != source_counts[(ephi, k)]:
+                        problems.append(f"{where}: the source holds {n} all-zero exit points, its manifest records "
+                                        f"{source_counts[(ephi, k)]} zero-filled points")
                 back = fresh[r[zero], FIELDS]
                 if np.any(back != 0.0):
-                    problems.append(f"{where}: {int(np.any(back != 0.0, axis=1).sum())} of the source's {n} "
-                                    f"zero-filled points come back nonzero (largest |value| "
+                    problems.append(f"{where}: {int(np.any(back != 0.0, axis=1).sum())} of the source's "
+                                    f"{int(zero.sum())} all-zero points come back nonzero (largest |value| "
                                     f"{float(np.max(np.abs(back)))!r})")
         exempted = f"; {len(exempt)} zero-source dark records exempt from the all-zero count" if exempt else ""
         return _row("rim.zero_fill", "the source's zero-filled points come back exactly zero and the zero-fill counts "
-                    "match per key and polarization (HF-029)", problems,
+                    "match per key and polarization; a zero-source record the fresh sidecar declares dark is exempt "
+                    "from the count only (HF-029)", problems,
                     f"{totals['0']} (Ephi=0) and {totals['1']} (Ephi=1) zero-filled points{exempted}",
                     {"zero_filled": totals, "zero_source_records_exempt": exempt})
 
@@ -858,11 +841,13 @@ class _Acceptance:
             raise _Refused(f"A I must be positive, got {ai!r} W")
         return ai
 
-    def _raw_powers(self) -> tuple[dict[tuple[int, int], tuple[float, float]], list[str]]:
+    def _raw_powers(self, job: _Job) -> tuple[dict[tuple[int, int], tuple[float, float]], list[str]]:
+        """``job``'s manifest's raw powers, (signed flux, |Re S|) by (Ephi, key position), and what is wrong with
+        them; a record that is not usable is left out and named."""
         def parse() -> tuple[dict[tuple[int, int], tuple[float, float]], list[str]]:
-            where = "the fresh manifest's exit_field.raw_powers_per_key"
+            where = f"the {job.label} manifest's exit_field.raw_powers_per_key"
             found, problems = _match_records(
-                _get(self.fresh.manifest, "exit_field", "raw_powers_per_key", where="the fresh manifest"),
+                _get(job.manifest, "exit_field", "raw_powers_per_key", where=f"the {job.label} manifest"),
                 self.keys, where, polarized=True)
             out = {}
             for k, record in sorted(found.items()):
@@ -875,7 +860,7 @@ class _Acceptance:
                 if extra:
                     problems.append(f"{where} at {key_text(self.keys[k])}: unexpected polarizations {extra}")
                 for ephi in (0, 1):
-                    at = f"the raw powers of {_where(ephi, self.keys[k])}"
+                    at = f"the {job.label} raw powers of {_where(ephi, self.keys[k])}"
                     if str(ephi) not in polarizations:
                         problems.append(f"{at} are missing")
                         continue
@@ -892,97 +877,105 @@ class _Acceptance:
                         continue
                     out[(ephi, k)] = (flux, absolute)
             return out, problems
-        return self._cached("raw", parse)
+        return self._cached(f"raw.{job.label}", parse)
 
-    def _transmittance(self) -> dict[int, dict[str, Any]]:
-        def parse() -> dict[int, dict[str, Any]]:
-            where = "the fresh sidecar's transmittance.per_key"
-            found = _strict(_get(self.fresh.sidecar, "transmittance", "per_key", where="the fresh sidecar"),
-                            self.keys, where)
-            out = {}
-            for k, record in found.items():
-                at = f"{where} at {key_text(self.keys[k])}"
-                polarizations = record.get("polarizations")
-                if not isinstance(polarizations, Mapping) or set(polarizations) != {"0", "1"}:
-                    raise _Refused(f"{at}: polarizations must hold exactly '0' and '1'")
-                out[k] = {"c_k": _number(record.get("c_k"), f"{at}: c_k"),
-                          "t_flux": {e: _number(_get(polarizations[str(e)], "t_flux", where=at), f"{at}: t_flux[{e}]")
-                                     for e in (0, 1)},
-                          "abs": {e: _number(_get(polarizations[str(e)], "outgoing_power_abs_re_s_w", where=at),
-                                             f"{at}: outgoing_power_abs_re_s_w[{e}]") for e in (0, 1)}}
-            return out
-        return self._cached("transmittance", parse)
+    def _source_is_3(self) -> bool:
+        return self.source.sidecar.get("schema_version") == "3.0"
+
+    def _fresh_records(self) -> tuple[dataset_v2.Records, list[int]]:
+        """The fresh sidecar's records (``dataset_v2.records``) and, for each declared key in ``self.keys`` order, its
+        position in ``records.keys``; a sidecar whose records cannot be read refuses the row."""
+        def parse() -> tuple[dataset_v2.Records, list[int]]:
+            try:
+                records = dataset_v2.records(self.fresh.sidecar, "the fresh sidecar")
+            except dataset_v2.DatasetV2Error as exc:
+                raise _Refused(str(exc)) from exc
+            order = [dataset_v2.key_position(records.keys, *key) for key in self.keys]
+            if None in order:
+                missing = self.keys[order.index(None)]
+                raise _Refused(f"the fresh sidecar's records lack the declared {key_text(missing)}")
+            return records, order
+        return self._cached("records", parse)
 
     def _unchecked(self, raw: Mapping) -> str:
         missing = 2 * len(self.keys) - len(raw)
         return f"; {missing} records without a raw power record not checked (powers.raw_records)" if missing else ""
 
     def _raw_records(self) -> Check:
-        raw, problems = self._raw_powers()
-        return _row("powers.raw_records", "one finite signed flux and |Re S| per declared key and polarization in the "
-                    "fresh manifest's exit_field.raw_powers_per_key", problems, f"{len(raw)} records")
-
-    def _is_dark(self, flux: float) -> bool:
-        return abs(flux) <= DARK_REL * self._ai()
+        raw, found = self._raw_powers(self.fresh)
+        problems = list(found)
+        try:
+            records, order = self._fresh_records()
+        except _Refused as exc:
+            problems.append(str(exc))
+        else:
+            for (ephi, k), (flux, _) in sorted(raw.items()):
+                side = records.flux_w[ephi][order[k]]
+                if side is None or not abs(side - flux) <= STORED_REL * abs(flux):
+                    problems.append(f"{_where(ephi, self.keys[k])}: the fresh sidecar's exit_flux_re_s_dot_n_w "
+                                    f"{side!r} W is not the fresh manifest's raw flux {flux!r} W")
+        summary = f"{len(raw)} fresh records"
+        if self._source_is_3():
+            source_raw, source_problems = self._raw_powers(self.source)
+            problems += source_problems
+            summary += f", {len(source_raw)} source records"
+        return _row("powers.raw_records", "one finite signed flux and |Re S| >= 0 per declared key and polarization in "
+                    "the fresh manifest's exit_field.raw_powers_per_key, and in a 3.0 source's; the fresh sidecar's "
+                    f"exit_flux_re_s_dot_n_w equal to the fresh raw flux to {STORED_REL:g} (OR-062)", problems, summary)
 
     def _dark(self) -> Check:
-        raw, _ = self._raw_powers()
-        scale = self._scale_records()
-        floor = DARK_REL * self._ai()
+        raw, _ = self._raw_powers(self.fresh)
+        records, order = self._fresh_records()
+        ai = self._ai()
         problems = []
-        for (ephi, k), (flux, _) in sorted(raw.items()):
-            computed, declared = abs(flux) <= floor, scale[k][1][ephi]
+        for (ephi, k), (_, absolute) in sorted(raw.items()):
+            computed, declared = dataset_v2.is_dark(absolute, ai), records.dark[ephi][order[k]]
             if computed != declared:
-                problems.append(f"{_where(ephi, self.keys[k])}: the raw flux {flux!r} W is "
-                                f"{'' if computed else 'not '}a numerical zero, but dark{ephi} is {declared}")
-        n_dark = sum(1 for flux, _ in raw.values() if abs(flux) <= floor)
-        return _row("powers.dark", f"dark<p> recomputed as |raw flux| <= {DARK_REL:g} A I = {floor:.6g} W", problems,
+                problems.append(f"{_where(ephi, self.keys[k])}: the fresh |Re S| {absolute!r} W is "
+                                f"{'' if computed else 'not '}at or below {DARK_REL:g} A I, but the sidecar's dark is "
+                                f"{declared}")
+        n_dark = sum(1 for _, absolute in raw.values() if dataset_v2.is_dark(absolute, ai))
+        return _row("powers.dark", f"the fresh sidecar's dark<p> equal to |Re S| <= {DARK_REL:g} A I = "
+                    f"{DARK_REL * ai:.6g} W, |Re S| from the fresh manifest (OR-038, OR-062)", problems,
                     f"{n_dark} dark of {len(raw)} records{self._unchecked(raw)}")
 
     def _outgoing(self) -> Check:
-        raw, _ = self._raw_powers()
-        scale = self._scale_records()
-        problems = []
-        for (ephi, k), (flux, _) in sorted(raw.items()):
-            where = _where(ephi, self.keys[k])
-            stored = self.fresh.waveguide[ephi][self.rows[ephi][k], OUTGOING]
-            nonzero = stored != 0.0
-            # The raw flux preserved in the manifest decides, never the stored value: a numerical zero stores 0, any
-            # other flux is stored as it is. A declared dark flag requires 0 on its own (OR-038).
-            if self._is_dark(flux):
-                if nonzero.any():
-                    problems.append(f"{where}: the raw flux {flux!r} W is a numerical zero, so OutgoingPower is 0 on "
-                                    f"every row; {int(nonzero.sum())} rows hold up to "
-                                    f"{float(np.max(np.abs(stored)))!r} W")
-            else:
-                dev = float(np.max(np.abs(stored - flux)))
-                if not dev <= STORED_REL * abs(flux):
-                    problems.append(f"{where}: OutgoingPower differs from the raw flux {flux!r} W by up to {dev:.3g} W")
-            if scale[k][1][ephi] and nonzero.any():
-                problems.append(f"{where}: dark{ephi} is true, so OutgoingPower is 0 on every row; "
-                                f"{int(nonzero.sum())} rows hold up to {float(np.max(np.abs(stored)))!r} W")
-        return _row("powers.outgoing", "stored OutgoingPower 0 on every row where the raw flux is a numerical zero or "
-                    f"dark<p> is true (OR-038), the raw flux to {STORED_REL:g} on every row otherwise", problems,
-                    f"{len(raw)} records{self._unchecked(raw)}")
-
-    def _t_flux(self) -> Check:
-        raw, _ = self._raw_powers()
-        scale = self._scale_records()
-        per_key = self._transmittance()
+        raw, _ = self._raw_powers(self.fresh)
         ai = self._ai()
         problems = []
-        for (ephi, k), (flux, _) in sorted(raw.items()):
+        for (ephi, k), (_, absolute) in sorted(raw.items()):
             where = _where(ephi, self.keys[k])
-            t = per_key[k]["t_flux"][ephi]
-            if self._is_dark(flux) or scale[k][1][ephi]:
-                if t != 0.0:
-                    problems.append(f"{where}: a dark record's t_flux must be exactly 0, got {t!r}")
-                continue
-            expected = float(self.fresh.waveguide[ephi][self.rows[ephi][k][0], OUTGOING]) / ai
-            if not _relative(t, expected) <= STORED_REL:
-                problems.append(f"{where}: t_flux {t!r} against OutgoingPower / (A I) = {expected!r}")
-        return _row("powers.t_flux", f"t_flux = stored OutgoingPower / (A I) to {STORED_REL:g}, exactly 0 when dark",
+            stored = self.fresh.waveguide[ephi][self.rows[ephi][k], OUTGOING]
+            # The |Re S| preserved in the manifest decides, never the stored value or a flag (OR-038, OR-062).
+            if dataset_v2.is_dark(absolute, ai):
+                nonzero = stored != 0.0
+                if nonzero.any():
+                    problems.append(f"{where}: the fresh |Re S| {absolute!r} W is dark, so OutgoingPower is 0 on every "
+                                    f"row; {int(nonzero.sum())} rows hold up to {float(np.max(np.abs(stored)))!r} W")
+            else:
+                dev = float(np.max(np.abs(stored - absolute)))
+                if not dev <= STORED_REL * absolute:
+                    problems.append(f"{where}: OutgoingPower differs from the fresh |Re S| {absolute!r} W by up to "
+                                    f"{dev:.3g} W")
+        return _row("powers.outgoing", "stored OutgoingPower exactly 0 on every row of a record dark by the fresh "
+                    f"|Re S| (OR-038), equal to the fresh manifest's |Re S| to {STORED_REL:g} on every row otherwise (OR-062)",
                     problems, f"{len(raw)} records{self._unchecked(raw)}")
+
+    def _t(self) -> Check:
+        records, order = self._fresh_records()
+        problems: list[str] = []
+        for ephi in (0, 1):
+            table = self.fresh.waveguide[ephi]
+            index = np.full(len(table), -1)
+            for k, r in enumerate(self.rows[ephi]):
+                index[r] = order[k]
+            found = compare.key_power_problems(table[:, OUTGOING], table[:, INGOING], records, index, ephi,
+                                               "the fresh waveguide.csv")
+            problems += [found[record] for record in sorted(found)]
+        return _row("powers.t", f"the fresh sidecar's t = OutgoingPower / IngoingPower to {compare.POWER_REL:g}, with "
+                    "OutgoingPower finite, positive and the same on every row of a lit record, and exactly 0 on every "
+                    "row of a dark one, whose t is 0 (compare.key_power_problems; OR-038, OR-062)", problems,
+                    f"{2 * len(self.keys)} records")
 
     def _ingoing(self) -> Check:
         ai = self._ai()
@@ -999,66 +992,34 @@ class _Acceptance:
         return _row("powers.ingoing", f"IngoingPower = A I on every row of both jobs, to {STORED_REL:g} (OR-034)",
                     problems, f"A I = {ai!r} W")
 
-    def _intercept_constant(self) -> Check:
-        problems = []
-        for ephi in (0, 1):
-            fresh = self.fresh.waveguide[ephi]
-            for k, key in enumerate(self.keys):
-                column = fresh[self.rows[ephi][k], INTERCEPT]
-                if np.any(column != column[0]):
-                    i = int(np.flatnonzero(column != column[0])[0])
-                    problems.append(f"{_where(ephi, key)}: InterceptFactor is not constant within the key: row {i} of "
-                                    f"the key holds {float(column[i])!r}, its first row {float(column[0])!r}")
-        return _row("powers.intercept_factor", "InterceptFactor constant within each key (OR-034)", problems,
-                    f"{2 * len(self.keys)} records")
-
-    def _c_key(self) -> Check:
-        where = "the fresh sidecar's transmittance.c_key"
-        found = _strict(_get(self.fresh.sidecar, "transmittance", "c_key", where="the fresh sidecar"), self.keys, where)
-        per_key = self._transmittance()
-        problems = []
-        for k, key in enumerate(self.keys):
-            c = _number(found[k].get("c_k"), f"{where} at {key_text(key)}: c_k")
-            recomputed = dataset_v2.c_key(key[0], key[1], self.theta_list)
-            rel = _relative(c, recomputed)
-            self._note("intercept_factor", rel, key_text(key), INTERCEPT_REL)
-            if not rel <= INTERCEPT_REL:
-                problems.append(f"at {key_text(key)}: the sidecar's c_key {c!r} against {recomputed!r} recomputed "
-                                "from the declared grid")
-            if not _relative(per_key[k]["c_k"], c) <= INTERCEPT_REL:
-                problems.append(f"at {key_text(key)}: transmittance.per_key c_k {per_key[k]['c_k']!r} against "
-                                f"c_key {c!r}")
-            for ephi in (0, 1):
-                first = float(self.fresh.waveguide[ephi][self.rows[ephi][k][0], INTERCEPT])
-                rel = _relative(first, c)
-                self._note("intercept_factor", rel, _where(ephi, key), INTERCEPT_REL)
-                if not rel <= INTERCEPT_REL:
-                    problems.append(f"{_where(ephi, key)}: InterceptFactor {first!r} against the sidecar's c_key "
-                                    f"{c!r}")
-        return _row("powers.c_key", f"InterceptFactor and transmittance c_k equal to c_key, itself equal to |cos theta| "
-                    f"or cell_90 recomputed from the declared grid, to {INTERCEPT_REL:g} (OR-034)", problems,
-                    f"{len(self.keys)} keys, cell_90 = {dataset_v2.cell_90(self.theta_list)!r}")
-
     def _abs_re_s(self) -> Check:
-        raw, _ = self._raw_powers()
-        per_key = self._transmittance()
+        raw, _ = self._raw_powers(self.fresh)
         floor = DARK_REL * self._ai()
+        from_manifest = self._source_is_3()
+        source_raw = self._raw_powers(self.source)[0] if from_manifest else {}
+        against = ("the source manifest's raw |Re S| (a 3.0 source; on dark keys too, where both jobs store "
+                   "OutgoingPower 0)" if from_manifest else "the source's OutgoingPower (a 1.0 source)")
         problems = []
+        missing = 0
         for (ephi, k), (_, absolute) in sorted(raw.items()):
             where = _where(ephi, self.keys[k])
-            source = float(self.source.waveguide[ephi][self.rows[ephi][k][0], OUTGOING])
+            if from_manifest:
+                if (ephi, k) not in source_raw:
+                    missing += 1
+                    continue
+                source = source_raw[(ephi, k)][1]
+            else:
+                source = float(self.source.waveguide[ephi][self.rows[ephi][k][0], OUTGOING])
             diff = abs(absolute - source)
             self._note("abs_re_s", _relative(absolute, source) if diff > floor else 0.0, where, ABS_RE_S_REL)
             if not diff <= max(ABS_RE_S_REL * abs(source), floor):
-                problems.append(f"{where}: the fresh |Re S| {absolute!r} W against the source's OutgoingPower "
-                                f"{source!r} W (relative difference {_relative(absolute, source):.3g})")
-            side = per_key[k]["abs"][ephi]
-            if not abs(side - absolute) <= STORED_REL * abs(absolute):
-                problems.append(f"{where}: the sidecar's outgoing_power_abs_re_s_w {side!r} W is not the manifest's "
-                                f"raw |Re S| {absolute!r} W")
-        return _row("powers.abs_re_s", f"the fresh |Re S| (raw_powers_per_key) equals the source's OutgoingPower to "
-                    f"{ABS_RE_S_REL:g} relative (absolute {DARK_REL:g} A I at zero), as step 8b compared them; a "
-                    "changed definition of either shows here", problems, f"{len(raw)} records{self._unchecked(raw)}")
+                problems.append(f"{where}: the fresh |Re S| {absolute!r} W against {source!r} W (relative difference "
+                                f"{_relative(absolute, source):.3g})")
+        unchecked = self._unchecked(raw) + (f"; {missing} records without a source raw power record not checked "
+                                            "(powers.raw_records)" if missing else "")
+        return _row("powers.abs_re_s", f"the fresh |Re S| (raw_powers_per_key) equals {against} to {ABS_RE_S_REL:g} "
+                    f"relative (absolute {DARK_REL:g} A I at zero), as step 8b compared them; a changed definition of "
+                    "either shows here", problems, f"{len(raw) - missing} records{unchecked}")
 
     def _poynting(self) -> Check:
         rule = (f"the fresh raw flux equals step 8b's flux_z_w to {POYNTING_REL:g} relative (absolute {DARK_REL:g} A I "
@@ -1066,7 +1027,7 @@ class _Acceptance:
         if self.poynting is None:
             return Check("powers.poynting", True, "info", "not requested (--poynting)")
         data = _read_json(self.poynting, "the --poynting record", read_text=self.inputs.read_text)
-        raw, _ = self._raw_powers()
+        raw, _ = self._raw_powers(self.fresh)
         floor = DARK_REL * self._ai()
         seen, problems = read_poynting(data, self.keys, self.inputs.digest(self.source.root / "manifest.json"))
         for (ephi, k), f8b in sorted(seen.items()):
@@ -1232,10 +1193,11 @@ def write_report(result: ReexportResult) -> None:
 
 def check(source_job: Path, fresh_job: Path, poynting: Path | None = None, eps: float = EPS,
           write: bool = True) -> ReexportResult:
-    """Run the acceptance of ``fresh_job`` (schema 2) against ``source_job`` (schema 1) and, with ``write``, write
-    ``<fresh_job>/reexport_check.json`` (``write_report``); only into a fresh job whose sidecar declares schema 2.x,
-    so that a swapped call never writes into a schema-1 source. ``poynting`` is step 8b's poynting.json for the
-    source job, or None.
+    """Run the acceptance of ``fresh_job`` (schema 3.0) against ``source_job`` (schema 1.0 or 3.0) and, with
+    ``write``, write ``<fresh_job>/reexport_check.json`` (``write_report``); only into a fresh job whose sidecar
+    declares schema 3.x and carries no conversion mark, so that a swapped call never writes into a schema-1 source and
+    nothing is written into a converted dataset (OR-062). ``poynting`` is step 8b's poynting.json for the source job,
+    or None.
 
     Raises ``FileNotFoundError`` when a job directory or the poynting file is missing (a usage error); every
     problem with the jobs' contents becomes a failing row instead.
@@ -1250,8 +1212,7 @@ def check(source_job: Path, fresh_job: Path, poynting: Path | None = None, eps: 
         raise ValueError(f"eps must be a finite positive number, got {eps!r}")
     acceptance = _Acceptance(source_job, fresh_job, None if poynting is None else Path(poynting), float(eps))
     checks = acceptance.run()
-    version = acceptance.fresh.sidecar.get("schema_version")
-    target = fresh_job / REPORT_NAME if isinstance(version, str) and version.split(".")[0] == FRESH_MAJOR else None
+    target = fresh_job / REPORT_NAME if acceptance.fresh_reportable else None
     result = ReexportResult(str(source_job), str(fresh_job), None if poynting is None else str(poynting), checks,
                             acceptance.largest, tolerances(float(eps)),
                             report_target=None if target is None else str(target),
@@ -1264,9 +1225,10 @@ def check(source_job: Path, fresh_job: Path, poynting: Path | None = None, eps: 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m bbsim.reexport_check", description=__doc__.splitlines()[0])
-    parser.add_argument("--source", type=Path, required=True, help="the schema-1 source job directory")
+    parser.add_argument("--source", type=Path, required=True, help="the schema-1.0 or 3.0 source job directory")
     parser.add_argument("--fresh", type=Path, default=None,
-                        help="the schema-2 job run_frequency --from-solved made from it (required unless --preflight)")
+                        help="the schema-3.0 job run_frequency --from-solved made from it (required unless "
+                             "--preflight)")
     parser.add_argument("--poynting", type=Path, default=None,
                         help="step 8b's diagnose_poynting/poynting.json of the source job")
     parser.add_argument("--preflight", action="store_true",
