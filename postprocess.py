@@ -603,8 +603,11 @@ def simulate_photon_emission(
     Simulate a single photon emission event through a waveguide and into free space.
 
     The simulation proceeds in three stages:
-    1. Compute the transmission probability |S21|² for the given incident angles and polarizations,
-       and decide probabilistically if the photon reaches the waveguide's output face.
+    1. Compute the transmission |S21|² for the given incident angles and polarizations,
+       and decide probabilistically if the photon reaches the waveguide's output face. Under 1.0 the value is a
+       probability in [0, 1]. Under 3.x it is the mixed T as computed (``get_S21``: no cap, no rescale), which can
+       exceed one; the draw ``np.random.rand() < S21_squared`` then always succeeds, so such a key transmits every
+       photon and the returned ``S21_squared`` keeps the value above one.
     2. If the photon reaches the end face, sample a spatial emission point from the normalized
        outgoing face distribution.
     3. Sample an angular emission direction and polarization from the normalized far-field distribution.
@@ -635,7 +638,7 @@ def simulate_photon_emission(
     dict
         A dictionary with the following keys:
         - "S21_squared" : float
-            Transmission probability |S21|².
+            Transmission |S21|²: a probability under 1.0; under 3.x the mixed T as computed, which can exceed one.
         - "reached_end" : bool
             Whether the photon reached the output face.
         - "sampled_point" : pandas.Series, optional
@@ -830,6 +833,8 @@ def main(argv=None):
     )
     num_reached = sum(1 for r in all_results if r["reached_end"])
     print(f"Out of {N} photons, {num_reached} reached the end face.")
+    # The fraction of photons that reached the end face: under 3.x a mixed T above one transmits every photon, so this
+    # rate stops at 1 where the value printed in stage 1 is above it.
     print(f"Transmission rate: {num_reached / N:.4f}")
     reached = [r for r in all_results if r["reached_end"]]
     points = pd.DataFrame([{

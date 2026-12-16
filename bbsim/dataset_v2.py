@@ -60,7 +60,8 @@ _THETA_90_TOL_DEG = 1e-9
 
 
 class DatasetV2Error(ValueError):
-    """A 2.0 dataset quantity cannot be formed: the run stops before anything is written."""
+    """A dataset quantity cannot be formed, so the run stops before anything is written, or a sidecar's records
+    cannot be read (``records``)."""
 
 
 def _is_90(theta_deg: float) -> bool:
@@ -687,7 +688,7 @@ class DatasetV2Result:
     rho_per_key: list[dict[str, Any]] = dataclasses.field(default_factory=list)
 
 
-# --- Readers shared by the 2.0 producer and consumers (bbsim.compare, bbsim.reexport_check) -------------------------
+# --- Readers shared by the producer and consumers (bbsim.compare, bbsim.reexport_check) -----------------------------
 #
 # One implementation of each, so that a declared key, a row's key and a declared exit lattice are read the same way by
 # the runner, the comparison and the re-export acceptance (HF-040, HF-052).
@@ -899,7 +900,8 @@ def build(extracted: Mapping[int, Extracted], grid: ExitGrid, cross_section: Map
     """The 3.0 tables and sidecar blocks from one job's raw extraction of both polarizations (OR-062).
 
     Per declared key and polarization, with floor = ``DARK_REL`` * ``incoming_w``: the record is dark when its |Re S|
-    is at or below the floor (``is_dark``); its stored OutgoingPower is 0.0 when dark, else |Re S|, and its
+    is at or below the floor (``is_dark``; |Re S| integrates noise without cancellation, so a physically dark key can
+    be stored lit with a T near 1e-11); its stored OutgoingPower is 0.0 when dark, else |Re S|, and its
     t = OutgoingPower / IngoingPower, stored as measured (no cap: a t above 1 is kept). The sanity ratio is
     flux / |Re S| (``sanity_ratio``, CDX-009). The far-field ratio is the hemisphere power over the flux when the flux
     is above the floor, else None, whatever the dark flag is. Re rho is formed on the fields as exported, with the
@@ -942,7 +944,7 @@ def build(extracted: Mapping[int, Extracted], grid: ExitGrid, cross_section: Map
     if shape not in QUADRATURE_BY_SHAPE:
         raise DatasetV2Error(f"unknown exit cross-section shape {shape!r}: expected one of {sorted(QUADRATURE_BY_SHAPE)}")
     ny, nz = int(grid.counts[1]), int(grid.counts[2])
-    # The steps describe the lattice (a rectangle's nodes are found with them); no field scale uses them any more.
+    # The steps describe the lattice (a rectangle's nodes are found with them); nothing else uses them here.
     _positive_finite("the exit lattice step along y_e", grid.step_mm[1])
     _positive_finite("the exit lattice step along z_e", grid.step_mm[2])
     floor = DARK_REL * incoming
@@ -1148,7 +1150,11 @@ _POLARIZATIONS = ("0", "1")
 
 def is_dark(abs_w: float, incoming_w: float) -> bool:
     """A record is dark when its |Re S| over the exit face is at or below ``DARK_REL`` times the entrance power A I
-    (OR-038, on the 3.0 numerator)."""
+    (OR-038, on the 3.0 numerator, OR-062).
+
+    The magnitude integrates the field's noise without cancellation, so a physically dark key can come out lit, with
+    a T near 1e-11: its fields are then non-zero noise and its power is negligible. The signed flux, where noise
+    cancels, is recorded beside it and is not the rule."""
     return float(abs_w) <= DARK_REL * float(incoming_w)
 
 

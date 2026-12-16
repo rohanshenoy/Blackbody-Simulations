@@ -219,7 +219,8 @@ class ExitFieldConfig:
 
 
 SCHEMAS = (1, 3)
-# The interim 2.0 format (HF-050, OR-034) is no longer written (OR-062); an existing 2.0 dataset is converted on disk.
+# The interim 2.0 format (HF-050, OR-034) is refused as a schema to write (OR-062); an existing 2.0 dataset is
+# converted on disk.
 SCHEMA_2_REFUSAL = ("output.schema = 2 is the interim format and is no longer written: use 3, and convert an existing "
                     "2.0 dataset with python -m bbsim.convert_dataset")
 

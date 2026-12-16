@@ -8,8 +8,8 @@ Two dataset schemas are read, 1.0 and 3.0 (OR-062). A directory's schema comes f
 (``<stem>.dataset.json`` next to ``<stem>_Ephi=<n>``, as a job root and an assembled tree hold it), else from its
 waveguide.csv column list (``dataset_schema``); anything else fails a check and is never guessed. The 3.0 labels are the
 1.0 labels in another order, so a table carrying them is read only with its sidecar. A 2.x dataset (its sidecar, or the
-16-column header ending in InterceptFactor) is refused, and the refusal names the converter: it is converted to 3.0
-first (``python -m bbsim.convert_dataset``), never read as it is.
+16-column 2.0 header, ``schema.WAVEGUIDE_COLUMNS_V2``) is refused, and the refusal names the converter: it is converted
+to 3.0 first (``python -m bbsim.convert_dataset``), never read as it is.
 
 On both schemas T = OutgoingPower / IngoingPower per key, and the six exit-field values are compared by position with
 no factor (a 3.0 table stores the fields as exported).
@@ -178,7 +178,7 @@ def _refuse_interim(sidecar: Mapping | None, source: object) -> None:
 
 
 def _refuse_interim_header(columns: list[str], table: object) -> None:
-    """Refuse the 16-column 2.0 header ending in InterceptFactor (OR-062), naming the converter."""
+    """Refuse the 16-column 2.0 header, ``schema.WAVEGUIDE_COLUMNS_V2`` (OR-062), naming the converter."""
     if list(columns) == list(WAVEGUIDE_COLUMNS_V2):
         raise _interim(f"{table} carries the 16 columns of 2.0, ending in {INTERCEPT_FACTOR}")
 

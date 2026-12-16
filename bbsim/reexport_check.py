@@ -410,7 +410,9 @@ class _Acceptance:
                                 f"and is never compared as the {job.label} job")
             elif dataset_v2.version_major(version) == INTERIM_MAJOR:
                 problems.append(f"the {job.label} sidecar declares {version!r}, the interim 2.x format, which no "
-                                f"checker reads: convert the dataset to 3.0 first with {CONVERT_COMMAND}")
+                                f"checker reads; a dataset converted from 2.x is refused here as well, so no form of "
+                                f"this dataset is the {job.label} job; a 2.x dataset is converted to 3.0 for the other "
+                                f"readers with {CONVERT_COMMAND}")
             elif job is self.fresh and dataset_v2.version_major(version) == FRESH_MAJOR:
                 self.fresh_reportable = True
         sv, fv = declared["source"], declared["fresh"]

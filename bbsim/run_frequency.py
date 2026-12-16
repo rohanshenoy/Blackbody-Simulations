@@ -48,7 +48,7 @@ import numpy as np
 from bbsim import aedt_temp as tempdir
 from bbsim import dataset_v2, exit_lattice, licence_guard, stop
 from bbsim.config import RunConfig, build_config, config_to_dict, load_config
-# build_dataset_record_v2 is no longer called here; it stays importable from this module for the cluster's Slurm-script
+# build_dataset_record_v2 is not called here; it stays importable from this module for the cluster's Slurm-script
 # tests that patch it, until they move to the 3.0 builder (OR-062).
 from bbsim.dataset_record import (REEXPORT_TOOL, build_dataset_record, build_dataset_record_v2,  # noqa: F401
                                   build_dataset_record_v3, modes_record_v2)
@@ -302,8 +302,7 @@ def check_before_aedt(cfg: RunConfig, reference: Mapping | None) -> None:
     """Refuse, from the configuration alone and before any job copy or AEDT session, a run whose output cannot be
     written: under schema 1 a column-order reference (schema 1 neither needs nor applies it); under schema 3
     anything but both polarizations, a missing reference on any job but the reference job (HF-041), and a reference
-    job whose grid lacks its two reference keys. No theta = 90 deg key is needed: it served ``cell_90`` (HF-049),
-    which lapses with the divisor (OR-062).
+    job whose grid lacks its two reference keys. No theta = 90 deg key is needed (OR-062).
     Under both schemas, first a run with no frequency (solver.frequency_ghz may be absent from a config, for a
     job-array plan to supply; HF-057, OR-047), then an acceptance reference_job that is not an existing directory: the
     job that is to judge this one must exist before a licensed solve (CDX-039)."""

@@ -24,7 +24,7 @@ take; a tree that passes is one BBRsim's loader accepts as far as these rules re
   (one schema per tree; a 2.x sidecar fails with the command that converts it, ``python -m bbsim.convert_dataset``,
   OR-062), whose ``dataset_id`` and ``frequency_label`` are its name's and whose ``frequency_ghz`` is within 0.1 % of
   the directory frequency (``BBRDatasetSidecar::Parse``, BBR024); its ``far_field.columns`` and ``exit_field.columns``
-  are the schema-3 lists, the waveguide's fifteen labels without ``InterceptFactor`` (absent BBR024, otherwise
+  are the schema-3 lists, the waveguide's fifteen labels with no sixteenth column (absent BBR024, otherwise
   BBR025); its ``files`` has exactly the four CSV keys, each recording the file's sha256, bytes and rows (the
   non-blank lines after the header), as BBRsim's validator checks them (BBR024);
 - per dataset ID, every sidecar's ``tree_invariant.invariant`` agrees with the lowest frequency's on the blocks
@@ -65,7 +65,7 @@ SIDECAR_SUFFIX = ".dataset.json"
 CSV_NAMES = ("far_field.csv", "waveguide.csv")
 EPHI_FILES = (*CSV_NAMES, "manifest.json")
 # The schema-3 columns, by position, as BBRsim's sidecar parser requires them and BBRHFSSData reads them: the
-# waveguide's fifteen labels, with no InterceptFactor (OR-062)
+# waveguide's fifteen labels, with no sixteenth column (OR-062)
 COLUMNS = {"far_field.csv": ("Freq", "Ephi", "IWavePhi", "IWaveTheta", "Phi", "Theta", "rEphi_real", "rEphi_imag",
                              "rEtheta_real", "rEtheta_imag"),
            "waveguide.csv": ("Freq", "Ephi", "IWavePhi", "IWaveTheta", "OutgoingPower", "IngoingPower", "X", "Y", "Z",

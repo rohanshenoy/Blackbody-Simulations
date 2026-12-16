@@ -12,8 +12,9 @@ phi {0, 45, 90} x theta {90, 135, 180} deg; this checks that the new solve repro
 26 new keys can be trusted.
 
 The compared quantity is the magnitude-power ratio T = OutgoingPower / IngoingPower on both sides, each from its
-table's first row at the key: in 3.0 OutgoingPower is the integral of |Re S| over the exit face, exactly 0 on a dark
-key, as schema 1 defines it (OR-062). The new table's powers are first held to its sidecar's records
+table's first row at the key: on both sides OutgoingPower is the integral of |Re S| over the exit face, schema 1's
+definition, which 3.0 takes up (OR-062); a 3.0 dark key stores it as exactly 0, where schema 1 keeps the calculator's
+value. The new table's powers are first held to its sidecar's records
 (``dataset_v2.records``, matched by key value, not by position) at every key. The exit flux the sidecar records beside
 them never enters: it differs from |Re S| by 0.2 % at normal incidence and 10 to 18 % on oblique keys (step 8b,
 CDX-009), so it would hide the mesh and solver differences this measures. The tolerance, 0.5 % of T_ref, sits above
@@ -320,8 +321,10 @@ class _Acceptance:
                                 f"accepted as the {job.label} job")
             elif dataset_v2.version_major(version) == INTERIM_MAJOR:
                 problems.append(f"{at} declares schema_version {version!r}, the interim 2.x format, which no checker "
-                                f"reads; the {job.label} job must be schema {major}.x, and a 2.x dataset is converted "
-                                f"to 3.0 first with {CONVERT_COMMAND}")
+                                f"reads; the {job.label} job must be a schema {major}.x job the runner wrote, and a "
+                                f"dataset converted from 2.x is refused here as well, so no form of this dataset is "
+                                f"the {job.label} job; a 2.x dataset is converted to 3.0 for the other readers with "
+                                f"{CONVERT_COMMAND}")
             elif dataset_v2.version_major(version) != major:
                 problems.append(f"{at} declares schema_version {version!r}; the {job.label} job must be schema "
                                 f"{major}.x")
@@ -648,9 +651,10 @@ class _Acceptance:
                                   "t_new": _finite_or_none(t_new), "t_ref": _finite_or_none(t_ref),
                                   "rel_diff": _finite_or_none(rel), "status": status, "note": note})
         return _row("transmittance.shared_keys",
-                    f"the new table's OutgoingPower its sidecar's t * IngoingPower at every key (to {POWER_REL:g}, "
-                    f"exactly 0 when dark), then T = OutgoingPower / IngoingPower on both sides, no flux: "
-                    f"|T_new - T_ref| <= {self.tol:g} T_ref where T_ref >= {NOISE_REL:g} of the polarization's largest",
+                    f"the new table's OutgoingPower equals its sidecar's t * IngoingPower at every key (to "
+                    f"{POWER_REL:g}; exactly 0 when dark), then T = OutgoingPower / IngoingPower on both sides, no "
+                    f"flux: |T_new - T_ref| <= {self.tol:g} T_ref where T_ref >= {NOISE_REL:g} of the polarization's "
+                    "largest",
                     failures,
                     f"{counts['PASS']} compared within {self.tol:g}, {counts['noise']} below the band reported as "
                     "noise" + (f" ({noted} with T_new above it, noted on the row)" if noted else ""),

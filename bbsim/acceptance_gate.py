@@ -19,7 +19,9 @@ as needing nothing (CDX-039). A record that is present but malformed is refused;
 and neither does an array task (a manifest with a ``plan`` block), which must declare its acceptance, nor a schema-3.x
 job, which always records its own (OR-042), a re-export included. A converted dataset (its sidecar carries
 ``provenance.converted_from``) has no job acceptance at all: its source job's report binds the source files, so it is
-refused before anything of its own record is read, and a conversion mark that cannot be read is refused too (OR-062).
+refused before anything of its own record is read, and a conversion mark that cannot be read is refused too (OR-062):
+a sidecar whose ``provenance`` is present and not an object, or whose ``provenance.converted_from`` is present and not
+an object, is refused as an unreadable conversion mark, whatever its schema, before these rules are consulted.
 
 Is the job's report still about these bytes? (CDX-038.) A checker reads every input through one ``InputCapture``,
 which records the sha256 of the very bytes each reader parsed, and writes them into its report as the ``binding``
@@ -234,6 +236,9 @@ def required_acceptance(job: Path, manifest: Mapping, sidecar: Mapping) -> Requi
                             "re-export, which requires reexport_check")
         return Requirement(kind, None if reference is None else _resolved(reference),
                            None if tol is None else float(tol), "recorded at solve time")
+    # Two readings of the major, on purpose: version_major never raises, so a missing or non-text schema_version is not
+    # 3.x here and reaches the history rules; there a re-export is decided by its provenance.reexport alone, and only
+    # then does _schema_major read the version, refusing a missing or non-text one with the job named.
     if dataset_v2.version_major(sidecar.get("schema_version") if isinstance(sidecar, Mapping) else None) == "3":
         raise GateError(f"{job}: its sidecar is schema_version {sidecar['schema_version']!r}, but its manifest records "
                         "no config.acceptance; every 3.x job records its acceptance (OR-042), and the rules for jobs "
