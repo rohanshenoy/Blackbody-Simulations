@@ -1,7 +1,13 @@
-"""Arithmetic of the 2.0 dataset: the per-key divisor, quadrature weights, the field scale, rho and the
-far-field hemisphere power; ``build`` assembles them into the 2.0 tables and sidecar blocks. It also holds the readers
-the 2.0 producer and consumers share (``key_text``, ``key_index``, ``row_keys``, ``declared_grid``, ...), so the runner,
-``bbsim.compare`` and ``bbsim.reexport_check`` read a key, a row's key and a declared lattice the same way.
+"""Arithmetic of the 3.0 dataset: quadrature weights, the dark rule, the sanity ratio of the exit flux over |Re S|, rho
+and the far-field hemisphere power; ``build`` assembles them into the 3.0 tables and sidecar blocks (OR-062). A 3.0
+``waveguide.csv`` holds Jason's power pair: OutgoingPower the integral of |Re S| over the exit face (exactly 0 on a dark
+record), IngoingPower A I, the fields as exported, under the 15 labels ``WAVEGUIDE_COLUMNS_V3`` with no divisor column;
+T = OutgoingPower / IngoingPower. The exit flux Re S.n stays measured and recorded, and its bound against |Re S| stays a
+gate. ``records`` reads a 3.0 sidecar's per-key records. The module also holds the readers the producer and consumers
+share (``key_text``, ``key_index``, ``row_keys``, ``declared_grid``, ...), so the runner, ``bbsim.compare`` and
+``bbsim.reexport_check`` read a key, a row's key and a declared lattice the same way. The interim 2.0 divisor
+(``cell_90``, ``c_key``), field scale (``scale_factor``) and strings stay importable for the cluster's checker; nothing
+on the writing path uses them.
 
 Everything here is pure: arrays and numbers in, numbers out, no AEDT. The runner supplies one ``Extracted`` per
 polarization (the raw 1.0-labelled tables and the per-key exit flux and |Re S|), the exit lattice and the declared
@@ -11,10 +17,9 @@ Stored exit-field slots (columns 9-14 of the waveguide table, ``schema.EXIT_FIEL
 whatever the 1.0 headers say: Re Ex, Im Ex, Re Ey, Im Ey, Re Ez, Im Ez (ledger HF-038). Fields are always taken
 by position, never by label.
 
-Ledger: HF-040 (|E_t|^2 sampler, quadrature weights), HF-042 (rho from the sampler's density), HF-049 and
-OR-036 (cell_90 from the declared grid), OR-034 (the InterceptFactor column), CDX-015 (far-field fraction),
-HF-041 and HF-052 (the exporter column-order reference), CDX-009 (flux numerator, sanity bound), OR-038 (dark
-records).
+Ledger: OR-062 (the 3.0 format; reverses HF-039(1) and OR-034), HF-040 (|E_t|^2 sampler, quadrature weights), HF-042
+(rho from the sampler's density), CDX-015 (far-field fraction), HF-041 and HF-052 (the exporter column-order reference),
+CDX-009 (sanity bound), OR-038 (dark records); HF-049 and OR-036 (the interim cell_90).
 """
 from __future__ import annotations
 
@@ -35,13 +40,15 @@ from .sampling import SPEED_OF_LIGHT_M_PER_S, VACUUM_PERMEABILITY_H_PER_M
 if TYPE_CHECKING:
     from .extract import ExitGrid
 
-# A flux at or below DARK_REL * (entrance power A*I) is a numerical zero: the key is dark.
+# A power at or below DARK_REL * (entrance power A*I) is a numerical zero: a record is dark when its |Re S| is (OR-038,
+# OR-062), and a flux within that floor of zero has no far-field ratio.
 DARK_REL = 1e-12
 # The 90 degree cell's divisor floors cos(alpha) here (HF-049, BBRsim's uniform-theta emitter).
 COS_FLOOR = 0.01
 # Accepted range of flux / |Re S| on reachable keys (CDX-009); both ends are inclusive in the check that uses them.
 SANITY_BOUNDS = (0.5, 1.01)
-# A polarization whose flux is below WEAK_REL of that polarization's largest flux is exempt from the sanity bound.
+# A record whose stored OutgoingPower is at or below WEAK_REL of its polarization's largest is exempt from the sanity
+# bound.
 WEAK_REL = 1e-3
 ETA0 = VACUUM_PERMEABILITY_H_PER_M * SPEED_OF_LIGHT_M_PER_S
 
@@ -622,9 +629,10 @@ def _check_reference(reference: dict, aedt_version: str | None, pyaedt_version: 
                 f"{now!r}: export the reference again")
 
 
-# --- The 2.0 tables and sidecar blocks from one job's raw extraction (CDX-009, HF-040, HF-042, OR-034, OR-038) ----
+# --- The tables and sidecar blocks from one job's raw extraction (OR-062, CDX-009, HF-040, HF-042, OR-038) ----------
 #
-# Strings are verbatim from the schema-2.0 sidecar field list (ledger HF-047, HF-048); BBRsim's reader compares them.
+# Strings are verbatim from the sidecar field list (ledger HF-047, HF-048); BBRsim's reader compares them. The 2.0
+# transmittance strings, CELL_90_EMITTER and SCALE_RULE describe the interim format only; ``build`` writes none of them.
 
 TRANSMITTANCE_DEFINITION = "OutgoingPower / (IngoingPower * InterceptFactor)"
 TRANSMITTANCE_NUMERATOR = "exit_flux_re_s_dot_n"
@@ -661,14 +669,14 @@ class Extracted:
 class DatasetV2Result:
     """What ``build`` returns.
 
-    ``waveguide``: per Ephi, the 2.0 table (``schema.WAVEGUIDE_COLUMNS_V2``). ``far_field``: per Ephi, the input
-    table unchanged. ``blocks``: the sidecar blocks ``transmittance``, ``exit_field`` (``column_order_check``,
-    ``tangential_components``, ``quadrature``, ``scale``, ``sampler``), ``cross_term``, ``far_field``
-    (``normalization``, ``ff_over_flux``). ``raw_powers_per_key``: the manifest's ``exit_field.raw_powers_per_key``
-    (signed flux before the dark clamp, and |Re S|). ``flux_over_abs_re_s``: per key, flux / |Re S| per polarization
-    or null (manifest only). ``rho_per_key``: per key, Re rho on the sampler's density, 0 where either basis is dark
-    (a diagnostic; rho is not stored per key in the sidecar). Every per-key list has one record per declared key,
-    phi outer and theta inner.
+    ``waveguide``: per Ephi, the 3.0 table (``WAVEGUIDE_COLUMNS_V3``). ``far_field``: per Ephi, the input table
+    unchanged. ``blocks``: the sidecar blocks ``transmittance`` (``definition``, ``numerator``, ``incoming``,
+    ``per_key``), ``exit_field`` (``column_order_check``, ``tangential_components``, ``quadrature``, ``sampler``),
+    ``cross_term``, ``far_field`` (``normalization``, ``ff_over_flux``). ``raw_powers_per_key``: the manifest's
+    ``exit_field.raw_powers_per_key`` (the signed flux and |Re S|, as measured). ``flux_over_abs_re_s``: per key,
+    flux / |Re S| per polarization or null (manifest only). ``rho_per_key``: per key, Re rho on the sampler's density
+    of the fields as exported, 0 where either basis is dark (a diagnostic; rho is not stored per key in the sidecar).
+    Every per-key list has one record per declared key, phi outer and theta inner.
     """
 
     waveguide: dict[int, pd.DataFrame]
@@ -888,34 +896,36 @@ def _check_polarization_column(table: pd.DataFrame, ephi: int, where: str) -> No
 def build(extracted: Mapping[int, Extracted], grid: ExitGrid, cross_section: Mapping[str, Any], incoming_w: float,
           phi_values: Sequence[float], theta_values: Sequence[float], ff_steps_deg: tuple[float, float],
           polarization_filter_limit_ghz: float, order_check: Mapping[str, Any]) -> DatasetV2Result:
-    """The 2.0 tables and sidecar blocks from one job's raw extraction of both polarizations.
+    """The 3.0 tables and sidecar blocks from one job's raw extraction of both polarizations (OR-062).
 
-    Per declared key and polarization: the quadrature weights (trapezoid by each point's grid node, found from its
-    Y and Z as BBRsim finds it, for a rectangle; uniform for a disc), the scale W and the dark flag
-    (``scale_factor``), the sanity ratio flux / |Re S|, the far-field hemisphere power over the stored flux, and
-    Re rho on the scaled fields. ``cell_90`` is computed once over the whole declared theta list, so a grid without
-    theta = 90 deg is refused for every run (HF-049, OR-036: ``cell_90`` is defined by the band below 90 deg).
+    Per declared key and polarization, with floor = ``DARK_REL`` * ``incoming_w``: the record is dark when its |Re S|
+    is at or below the floor (``is_dark``); its stored OutgoingPower is 0.0 when dark, else |Re S|, and its
+    t = OutgoingPower / IngoingPower, stored as measured (no cap: a t above 1 is kept). The sanity ratio is
+    flux / |Re S| (``sanity_ratio``, CDX-009). The far-field ratio is the hemisphere power over the flux when the flux
+    is above the floor, else None, whatever the dark flag is. Re rho is formed on the fields as exported, with the
+    quadrature weights (trapezoid by each point's grid node, found from its Y and Z as BBRsim finds it, for a
+    rectangle; uniform for a disc), 0 when either basis is dark. Nothing depends on a theta = 90 deg key.
 
-    Row order within a key is free for a rectangle: W and the blocks do not depend on it. Tables keep their rows
-    in input order and every stored value in its position: OutgoingPower becomes the key's stored flux (0 when
-    dark), IngoingPower ``incoming_w`` on every row, columns 9-14 times the key's W (1 when dark: the stored fields
-    are unchanged), the labels become ``schema.WAVEGUIDE_COLUMNS_V2`` and ``InterceptFactor`` (c_k) is appended
-    last. Far-field tables are returned unchanged.
+    Tables keep their rows in input order and every value in its position; the labels become
+    ``WAVEGUIDE_COLUMNS_V3``, OutgoingPower becomes the key's stored value and IngoingPower ``incoming_w`` on every
+    row. No field is multiplied and no column is appended. Far-field tables are returned unchanged. Row order within
+    a key is free for a rectangle: the blocks do not depend on it.
 
     Stops (``DatasetV2Error``, nothing returned) on: a polarization other than exactly 0 and 1; a declared key
     missing from, or an undeclared key present in, any table or power map of either polarization; a non-finite
-    flux, |Re S|, field or far-field value, or a negative |Re S|; a negative flux beyond the dark floor; a
-    non-dark record whose tangential integral is not positive; different point counts of the two polarizations
-    at a key; for a rectangle, a key that is not the whole lattice (a point off its node by more than ``NODE_TOL``
-    of the step, outside the lattice, or two points at one node) and polarizations whose rows are not at the same
-    nodes row by row (BBRsim pairs them by index); a positive flux with |Re S| = 0 at any key; and, on keys with
-    theta >= 90 deg whose stored flux exceeds ``WEAK_REL`` times the polarization's largest stored flux,
-    flux / |Re S| outside ``SANITY_BOUNDS``.
-    Dark records (stored flux 0) are never inside that band. Ratios of keys below 90 deg are reported only.
+    flux, |Re S|, field or far-field value, or a negative |Re S|; a lattice step that is not finite and positive;
+    different point counts of the two polarizations at a key; for a rectangle, a key that is not the whole lattice
+    (a point off its node by more than ``NODE_TOL`` of the step, outside the lattice, or two points at one node) and
+    polarizations whose rows are not at the same nodes row by row (BBRsim pairs them by index). Per record, naming
+    its polarization and key: a flux below minus the floor; a dark record whose flux is above the floor (the flux
+    cannot exceed |Re S|, so the record contradicts itself); a lit record whose weighted tangential field norm is not
+    finite and positive, whatever the other polarization is. On keys with theta >= 90 deg whose stored OutgoingPower
+    exceeds ``WEAK_REL`` times the polarization's largest stored OutgoingPower: flux / |Re S| outside
+    ``SANITY_BOUNDS``. Dark records (stored 0) are never inside that band; ratios of other keys are reported only.
     """
     if not isinstance(extracted, Mapping) or set(extracted) != {0, 1}:
         got = sorted(extracted) if isinstance(extracted, Mapping) else type(extracted).__name__
-        raise DatasetV2Error(f"schema 2 needs the extraction of both polarizations, Ephi 0 and 1, got {got}")
+        raise DatasetV2Error(f"schema 3 needs the extraction of both polarizations, Ephi 0 and 1, got {got}")
     incoming = _positive_finite("the entrance power A*I (incoming_w)", incoming_w)
     limit = _positive_finite("polarization_filter_limit_ghz", polarization_filter_limit_ghz)
     try:
@@ -927,16 +937,15 @@ def build(extracted: Mapping[int, Extracted], grid: ExitGrid, cross_section: Map
     order_block = _checked_order_check(order_check)
 
     keys = _declared_keys(phi_values, theta_values)
-    cell90 = cell_90(theta_values)                              # refuses a grid without theta = 90 deg
-    band_lo, band_hi = cell_90_band_deg(theta_values)
-    c_values = [c_key(phi, theta, theta_values) for phi, theta in keys]
 
     shape = cross_section.get("shape") if isinstance(cross_section, Mapping) else None
     if shape not in QUADRATURE_BY_SHAPE:
         raise DatasetV2Error(f"unknown exit cross-section shape {shape!r}: expected one of {sorted(QUADRATURE_BY_SHAPE)}")
     ny, nz = int(grid.counts[1]), int(grid.counts[2])
-    h_y = _positive_finite("the exit lattice step along y_e", grid.step_mm[1]) * 1e-3
-    h_z = _positive_finite("the exit lattice step along z_e", grid.step_mm[2]) * 1e-3
+    # The steps describe the lattice (a rectangle's nodes are found with them); no field scale uses them any more.
+    _positive_finite("the exit lattice step along y_e", grid.step_mm[1])
+    _positive_finite("the exit lattice step along z_e", grid.step_mm[2])
+    floor = DARK_REL * incoming
 
     # Per polarization: the tables' key index, the per-key powers and the raw field values, all checked.
     row_key: dict[int, np.ndarray] = {}
@@ -987,9 +996,9 @@ def build(extracted: Mapping[int, Extracted], grid: ExitGrid, cross_section: Map
                 raise DatasetV2Error(f"{ff_where} has non-finite values in {column}, the first at "
                                      f"{key_text(keys[ff_key[e][np.flatnonzero(~finite)[0]]])}")
 
-    # Per key and polarization: W, dark, the sanity ratio, ff_over_flux; then rho on the pair.
+    # Per key and polarization: dark by |Re S|, the stored power, the flux's stops, the sanity ratio, ff_over_flux;
+    # then rho on the pair of fields as exported.
     n_keys = len(keys)
-    scale = {e: [1.0] * n_keys for e in (0, 1)}
     dark = {e: [False] * n_keys for e in (0, 1)}
     stored = {e: [0.0] * n_keys for e in (0, 1)}
     ratio: dict[int, list[float | None]] = {e: [None] * n_keys for e in (0, 1)}
@@ -1018,27 +1027,42 @@ def build(extracted: Mapping[int, Extracted], grid: ExitGrid, cross_section: Map
                 weights = {e: quadrature_weights(shape, ny, nz, int(rows[e].size)) for e in (0, 1)}
             except DatasetV2Error as exc:
                 raise DatasetV2Error(f"at {key_text(key)}: {exc}") from exc
-        scaled = {}
+        values = {e: values_all[e][rows[e]] for e in (0, 1)}
         for e in (0, 1):
             where = f"Ephi={e} at {key_text(key)}"
-            values = values_all[e][rows[e]]
+            f_w, a_w = flux[e][k], absolute[e][k]
+            record_dark = is_dark(a_w, incoming)
+            if f_w < -floor:
+                raise DatasetV2Error(
+                    f"{where}: negative exit flux {f_w!r} W lies below the dark floor -{floor!r} W (|flux| <= "
+                    f"{DARK_REL} A I is a numerical zero): the key is unphysical")
+            if record_dark and f_w > floor:
+                raise DatasetV2Error(
+                    f"{where}: the record is dark by |Re S| ({a_w!r} W, at or below the floor {floor!r} W) but its "
+                    f"exit flux {f_w!r} W lies above the floor: the flux cannot exceed |Re S|, so the record "
+                    "contradicts itself")
             try:
-                w, is_dark = scale_factor(values, weights[e], h_y, h_z, flux[e][k], incoming)
-                ratio[e][k] = sanity_ratio(flux[e][k], absolute[e][k], incoming)
+                ratio[e][k] = sanity_ratio(f_w, a_w, incoming)
             except DatasetV2Error as exc:
                 raise DatasetV2Error(f"{where}: {exc}") from exc
-            scale[e][k], dark[e][k] = float(w), bool(is_dark)
-            stored[e][k] = 0.0 if is_dark else flux[e][k]
-            if not is_dark:
+            if not record_dark:
+                norm = _weighted_power(values[e], weights[e])
+                if not (math.isfinite(norm) and norm > 0.0):
+                    raise DatasetV2Error(
+                        f"{where}: the weighted tangential field norm is {norm!r} for a record lit by |Re S| "
+                        f"({a_w!r} W): it must be finite and positive")
+            dark[e][k] = bool(record_dark)
+            stored[e][k] = 0.0 if record_dark else float(a_w)
+            if f_w > floor:
                 ff_rows = extracted[e].far_field.iloc[np.flatnonzero(ff_key[e] == k)]
-                ff_over[e][k] = hemisphere_power_w(ff_rows, dtheta_ff, dphi_ff) / stored[e][k]
-            scaled[e] = values * w
+                ff_over[e][k] = hemisphere_power_w(ff_rows, dtheta_ff, dphi_ff) / f_w
         try:
-            rho_values[k] = rho(scaled[0], scaled[1], weights[0], dark[0][k], dark[1][k])
+            rho_values[k] = rho(values[0], values[1], weights[0], dark[0][k], dark[1][k])
         except DatasetV2Error as exc:
             raise DatasetV2Error(f"at {key_text(key)}: {exc}") from exc
 
-    # Sanity bound (CDX-009) on reachable keys of non-weak flux; dark records are stored as 0 and never inside.
+    # Sanity bound (CDX-009) on reachable keys, chosen by the stored OutgoingPower; dark records are stored as 0 and
+    # never inside.
     lo_bound, hi_bound = SANITY_BOUNDS
     failures = []
     for e in (0, 1):
@@ -1053,43 +1077,31 @@ def build(extracted: Mapping[int, Extracted], grid: ExitGrid, cross_section: Map
         raise DatasetV2Error(f"exit flux over |Re S| outside [{lo_bound}, {hi_bound}] on reachable keys: "
                              + "; ".join(failures))
 
-    # The 2.0 tables.
+    # The 3.0 tables: the raw values by position, the two powers set, nothing else changed.
     tables: dict[int, pd.DataFrame] = {}
     for e in (0, 1):
-        idx = row_key[e]
         out = extracted[e].waveguide.copy()
-        out.columns = list(schema.WAVEGUIDE_COLUMNS_V2[:15])
-        out["OutgoingPower"] = np.asarray(stored[e], dtype=float)[idx]
+        out.columns = list(WAVEGUIDE_COLUMNS_V3)
+        out["OutgoingPower"] = np.asarray(stored[e], dtype=float)[row_key[e]]
         out["IngoingPower"] = incoming
-        fields = values_all[e] * np.asarray(scale[e], dtype=float)[idx][:, None]
-        for j, name in enumerate(schema.WAVEGUIDE_COLUMNS_V2[9:15]):
-            out[name] = fields[:, j]
-        out[schema.INTERCEPT_FACTOR] = np.asarray(c_values, dtype=float)[idx]
-        tables[e] = out.loc[:, list(schema.WAVEGUIDE_COLUMNS_V2)]
+        tables[e] = out
 
     def head(k: int) -> dict[str, float]:
         return {"phi_deg": float(keys[k][0]), "theta_deg": float(keys[k][1])}
 
     blocks = {
         "transmittance": {
-            "definition": TRANSMITTANCE_DEFINITION,
-            "numerator": TRANSMITTANCE_NUMERATOR,
+            "definition": TRANSMITTANCE_DEFINITION_V3,
+            "numerator": TRANSMITTANCE_NUMERATOR_V3,
             "incoming": TRANSMITTANCE_INCOMING,
-            "c_key": [{**head(k), "c_k": float(c_values[k])} for k in range(n_keys)],
-            "cell_90": float(cell90),
-            "cell_90_assumes": {"emitter": CELL_90_EMITTER, "cos_floor": COS_FLOOR, "band_deg": [band_lo, band_hi]},
-            "above_one": TRANSMITTANCE_ABOVE_ONE,
-            "per_key": [{**head(k), "c_k": float(c_values[k]), "polarizations": {
-                str(e): {"t_flux": stored[e][k] / incoming, "outgoing_power_abs_re_s_w": absolute[e][k]}
+            "per_key": [{**head(k), "polarizations": {
+                str(e): {"t": stored[e][k] / incoming, "dark": dark[e][k], "exit_flux_re_s_dot_n_w": flux[e][k]}
                 for e in (0, 1)}} for k in range(n_keys)],
         },
         "exit_field": {
             "column_order_check": order_block,
             "tangential_components": list(TANGENTIAL_COMPONENTS),
             "quadrature": QUADRATURE_BY_SHAPE[shape],
-            "scale": {"rule": SCALE_RULE, "per_key": [
-                {**head(k), "w0": scale[0][k], "w1": scale[1][k], "dark0": dark[0][k], "dark1": dark[1][k]}
-                for k in range(n_keys)]},
             "sampler": SAMPLER,
         },
         "cross_term": {

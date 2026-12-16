@@ -1,10 +1,12 @@
-"""The HFSS dataset sidecar, schema 1.0 (agreed with the BBRSimulation session on 2026-10-04) and schema 2.0.
+"""The HFSS dataset sidecar, schema 1.0 (agreed with the BBRSimulation session on 2026-10-04), schema 3.0 (OR-062)
+and the interim schema 2.0.
 
 Built only from the run manifest as written to disk, so the sidecar cannot disagree with it. Pure:
-no AEDT; scipy is imported only for the schema-1 circular-guide Bessel zeros (the 2.0 path needs none).
+no AEDT; scipy is imported only for the schema-1 circular-guide Bessel zeros (the 2.0 and 3.0 paths need none).
 Canonical labels p, l, g (propagation, long, gap) are the Geant4 crack-local x, y, z and equal the exit-CS
-axes X, Y, Z. Schema 2.0 (the sidecar field list of ledger HF-047 and HF-048) is built from
-the same shared core as 1.0, so the blocks the two schemas have in common cannot drift apart.
+axes X, Y, Z. Schemas 2.0 (the sidecar field list of ledger HF-047 and HF-048) and 3.0 (the 2.0 sidecar without the
+divisor and the field scale) are built from the same shared core as 1.0, so the blocks the schemas have in common
+cannot drift apart.
 """
 from __future__ import annotations
 
@@ -43,6 +45,9 @@ X21P = 3.0542369282   # first zero of J2'  -> TE21
 _CONVERGENCE_FIELDS = ("achieved", "target", "passes_completed", "max_passes", "converged", "reasons")
 _REEXPORT_FIELDS = ("source_job", "source_manifest_sha256", "git_commit")
 _EXIT_FIELD_BLOCKS = ("column_order_check", "tangential_components", "quadrature", "scale", "sampler")
+# Schema 3.0 (OR-062): the 15 labels, no InterceptFactor; the exit-field blocks without the 2.0 field scale.
+_WAVEGUIDE_COLUMNS_V3 = tuple(WAVEGUIDE_COLUMNS_V2[:15])
+_EXIT_FIELD_BLOCKS_V3 = ("column_order_check", "tangential_components", "quadrature", "sampler")
 _CROSS_TERM_REL_TOL = 1e-6   # BBRsim's tolerance for valid_below_ghz against its re-derived limit
 
 
@@ -401,6 +406,65 @@ def build_dataset_record_v2(manifest: Mapping[str, Any], manifest_sha256: str,
         if (not isinstance(valid_below, (int, float)) or isinstance(valid_below, bool)
                 or not math.isclose(valid_below, limit, rel_tol=_CROSS_TERM_REL_TOL)):
             raise ValueError(f"schema-2 sidecar: cross_term.valid_below_ghz {valid_below!r} must equal "
+                             f"modes.polarization_filter_limit_ghz {limit!r} (BBRsim compares them to 1e-6)")
+        record["modes"] = modes
+    return record
+
+
+def build_dataset_record_v3(manifest: Mapping[str, Any], manifest_sha256: str,
+                            files: Mapping[str, Mapping[str, Any]], blocks: Mapping[str, Any],
+                            reexport: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The schema-3.0 sidecar for one solved frequency (OR-062): the 2.0 sidecar without the divisor and the field
+    scale.
+
+    The 1.0 core (provenance, frames, excitation, far_field, exit_field, symmetry, boundaries, geometry, files)
+    with ``exit_field.columns`` the 15 labels, plus the blocks shared with 2.0 (``model``, ``conventions``, the
+    exit grid's steps, ``plane_tolerance_m``, ``cross_term``, ``provenance.convergence`` and ``provenance.reexport``,
+    ``modes``). ``blocks`` is ``dataset_v2.DatasetV2Result.blocks``: its ``transmittance``, ``exit_field``
+    (``column_order_check``, ``tangential_components``, ``quadrature``, ``sampler``; no ``scale`` is copied),
+    ``cross_term`` and ``far_field`` (``normalization``, ``ff_over_flux``) are copied to their field-list
+    locations, never recomputed. ``reexport`` is None for a fresh solve, else the source job, its manifest hash and
+    the git commit of the re-export. The manifest and ``blocks`` are not modified.
+    """
+    exit_blocks = _require(blocks, "exit_field", "blocks")
+    far_blocks = _require(blocks, "far_field", "blocks")
+    transmittance = _require(blocks, "transmittance", "blocks")
+    cross_term = _require(blocks, "cross_term", "blocks")
+    chosen = {name: _require(exit_blocks, name, "blocks['exit_field']") for name in _EXIT_FIELD_BLOCKS_V3}
+    normalization = _require(far_blocks, "normalization", "blocks['far_field']")
+    ff_over_flux = _require(far_blocks, "ff_over_flux", "blocks['far_field']")
+    ef = manifest["exit_field"]
+    step_mm = _require(ef, "step_mm", "the manifest's exit_field block")
+    if step_mm is None or len(step_mm) != 3:
+        raise ValueError("schema-3 sidecar: the manifest's exit_field.step_mm must be [x, y, z] in mm, "
+                         f"got {step_mm!r}")
+    convergence = _convergence_record(manifest["solver"])
+    reexport_record = None if reexport is None else _reexport_record(reexport)
+
+    record = _core_record(manifest, manifest_sha256, files, SCHEMA_VERSION_V3, list(_WAVEGUIDE_COLUMNS_V3),
+                          copy.deepcopy(transmittance))
+    record["model"] = {"kind": MODEL_KIND_V2}
+    record["conventions"] = dict(CONVENTIONS_V2)
+    exit_field = record["exit_field"]
+    grid = copy.deepcopy(exit_field["grid"])      # the manifest's object: copy before adding the step
+    for axis, index in (("y_e", 1), ("z_e", 2)):
+        grid[axis]["step"] = step_mm[index] * 1e-3   # the step the runner used, copied, never recomputed
+    exit_field["grid"] = grid
+    exit_field.update({name: copy.deepcopy(value) for name, value in chosen.items()})
+    exit_field["plane_tolerance_m"] = PLANE_TOLERANCE_M_V2
+    record["cross_term"] = copy.deepcopy(cross_term)
+    record["far_field"]["normalization"] = normalization
+    record["far_field"]["ff_over_flux"] = copy.deepcopy(ff_over_flux)
+    record["provenance"]["convergence"] = convergence
+    if reexport_record is not None:
+        record["provenance"]["reexport"] = reexport_record
+    modes = modes_record_v2(manifest["geometry"]["cross_section"])
+    if modes is not None:
+        limit = modes["polarization_filter_limit_ghz"]
+        valid_below = record["cross_term"].get("valid_below_ghz")
+        if (not isinstance(valid_below, (int, float)) or isinstance(valid_below, bool)
+                or not math.isclose(valid_below, limit, rel_tol=_CROSS_TERM_REL_TOL)):
+            raise ValueError(f"schema-3 sidecar: cross_term.valid_below_ghz {valid_below!r} must equal "
                              f"modes.polarization_filter_limit_ghz {limit!r} (BBRsim compares them to 1e-6)")
         record["modes"] = modes
     return record
