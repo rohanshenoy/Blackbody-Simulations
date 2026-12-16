@@ -4,33 +4,35 @@ Usage::
 
     python -m bbsim.grid_acceptance --new JOB --reference JOB [--t-rel-tol 0.005]
 
-``--new`` is a finished schema-2 job on OR-036's incidence grid (theta 90 to 180 deg in 15 deg steps, phi 0 to 90 deg
+``--new`` is a finished 3.0 job on OR-036's incidence grid (theta 90 to 180 deg in 15 deg steps, phi 0 to 90 deg
 in 22.5 deg steps, both in the crack-local frame: 35 keys); ``--reference`` is the schema-1 job of the same dataset and
 frequency on the 15-key grid (theta 0 to 180 deg and phi 0 to 90 deg in 45 deg steps): crack1 and crack2
 ``job_tight1`` (step 5d), the round gap ``job_reference1`` (step 8). The two grids share nine keys, ``SHARED_KEYS``,
 phi {0, 45, 90} x theta {90, 135, 180} deg; this checks that the new solve reproduces the old one there, so that its
 26 new keys can be trusted.
 
-The compared quantity is the legacy magnitude-power ratio on both sides, not the schema-2 photon transmission:
-T_new = outgoing_power_abs_re_s_w / IngoingPower, the |Re S| integral the new sidecar keeps in
-``transmittance.per_key`` (matched by key value, not by position) over the new table's IngoingPower at the key;
-T_ref = OutgoingPower / IngoingPower from the reference table's first row at the key, as schema 1 defines T. Neither
-the stored schema-2 OutgoingPower (the exit flux) nor its InterceptFactor c_k enters: the flux differs from |Re S| by
-0.2 % at normal incidence and 10 to 18 % on oblique keys (step 8b, CDX-009), and c_k at theta = 90 deg follows the
-declared grid (cell_90 0.0838 on 15 keys, 0.0366 on 35), so either would hide the mesh and solver differences this
-measures behind the decided numerator and divisor changes. The tolerance, 0.5 % of T_ref, sits above the mesh noise
-measured at MaxDeltaE 0.005 (0.1 % between separately meshed polarizations in step 5d, 0.3 % for the round gap's
-2.5 deg facet check in step 8).
+The compared quantity is the magnitude-power ratio T = OutgoingPower / IngoingPower on both sides, each from its
+table's first row at the key: in 3.0 OutgoingPower is the integral of |Re S| over the exit face, exactly 0 on a dark
+key, as schema 1 defines it (OR-062). The new table's powers are first held to its sidecar's records
+(``dataset_v2.records``, matched by key value, not by position) at every key. The exit flux the sidecar records beside
+them never enters: it differs from |Re S| by 0.2 % at normal incidence and 10 to 18 % on oblique keys (step 8b,
+CDX-009), so it would hide the mesh and solver differences this measures. The tolerance, 0.5 % of T_ref, sits above
+the mesh noise measured at MaxDeltaE 0.005 (0.1 % between separately meshed polarizations in step 5d, 0.3 % for the
+round gap's 2.5 deg facet check in step 8).
 
 Rows, in order (the first stops the rest when it fails, as nothing else can be read in the right way):
 
-1. schema.declared: each job holds exactly one ``*.dataset.json`` sidecar; the new one declares schema 2.x, the
-   reference 1.x.
+1. schema.declared: each job holds exactly one ``*.dataset.json`` sidecar; the new one declares schema 3.x, the
+   reference 1.x, and neither carries a conversion mark (``provenance.converted_from``: a dataset converted from 2.0
+   is not a job the runner wrote, OR-062). A 2.x declaration on either side is refused naming the converter
+   (``dataset_v2.CONVERT_COMMAND``): no checker reads 2.x. The mark is checked first, so a converted dataset is
+   refused as such whatever else it lacks.
 2. identity: the same dataset_id and frequency_label on both.
 3. grid.new: the new sidecar declares exactly OR-036's product grid, 5 phi x 7 theta = 35 keys.
 4. grid.reference: the reference sidecar declares every shared key.
-5. tables: both polarizations' ``waveguide.csv`` of both jobs readable, their leading columns Freq, Ephi, IWavePhi,
-   IWaveTheta, OutgoingPower, IngoingPower (the same in both schemas, read by position), every key angle finite.
+5. tables: both polarizations' ``waveguide.csv`` of both jobs readable, the new job's header exactly 3.0's 15 labels
+   (the 16 of 2.0 refused naming the converter), the reference's leading columns Freq, Ephi, IWavePhi, IWaveTheta,
+   OutgoingPower, IngoingPower (the same in both schemas, read by position), every key angle finite.
 6. tables.keys: every table's rows lie at exactly one key of its own sidecar's declared product grid, every declared
    key has rows, every key the same number, and that number is the same in both polarizations of a job (CDX-040: the
    nine shared keys alone must not certify a table that lacks the other 26).
@@ -40,14 +42,17 @@ Rows, in order (the first stops the rest when it fails, as nothing else can be r
    keys, Freq and rows per key at load (BBR007, BBR009, BBR012).
 8. powers.ingoing: IngoingPower finite, positive and constant within each table, and equal between the new and the
    reference tables, to 1e-9 relative (same geometry, same Ei: the key's constant A I).
-9. transmittance.shared_keys: per shared key and polarization, where T_ref >= 1e-3 x the polarization's largest
+9. transmittance.shared_keys: first the new sidecar's records read (``dataset_v2.records``) and, at every declared
+   key with rows, the new table's OutgoingPower held to them: on a lit key finite, the same on every row and equal to
+   the record's t x IngoingPower (finite and positive) to 1e-12 relative; on a dark key exactly 0 on every row (OR-038,
+   OR-062). Then, per shared key and polarization, where T_ref >= 1e-3 x the polarization's largest
    T_ref over the shared keys, |T_new - T_ref| <= t_rel_tol x T_ref; keys below that band are reported as noise and
    do not fail (crack1's E-along-slot polarization at normal incidence carries T about 1e-10); a noise row whose
    T_new lies inside the band carries a note saying so.
 10. fields.pointwise.inputs (CDX-026, S42; severity fail): both jobs' datasets read for ``bbsim.field_pairing``,
-    validated in their own schema over every declared key (the new job's W undone), and aligned at the nine shared
+    validated in their own schema over every declared key, the 3.0 fields as stored, and aligned at the nine shared
     keys: exit points equal to 1e-12 m and far-field angles to 1e-9 deg in row order, the schema-1 grid's derived
-    step equal to the schema-2 declaration, no transmitting basis with a zero norm (BBR027).
+    step equal to the 3.0 declaration, no transmitting basis with a zero norm (BBR027).
 11. fields.pointwise (CDX-026, S42): the common-normalized densities g0, g1 and h of the two solves compared point by
     point at the shared keys, for the exit field and the far field, each deviation scaled to its reference maximum
     (``field_pairing``). A relative sign or phase between the polarizations, invisible to every integrated quantity
@@ -62,11 +67,11 @@ Rows, in order (the first stops the rest when it fails, as nothing else can be r
 
 Every number read must be finite: a missing, malformed or non-finite value fails the row that reads it, naming the key
 and polarization where there is one, and never escapes as an exception (CDX-030: nothing is compared with NaN). The
-rows, the per-key table, the binding and the verdict go to ``<new>/grid_acceptance.json`` (written only into a job whose sidecar
-declares schema 2, never into a 15-key source job), after the table is printed; a report that cannot be written is
-named on its own ``report:`` line and fails the run, without a traceback. The printed table ends in
-``GRID35: PASS`` or ``GRID35: FAIL <n>`` (n failing rows). Exit code 0 on PASS, 1 on FAIL, 2 when a job directory is
-missing or the arguments are wrong.
+rows, the per-key table, the binding and the verdict go to ``<new>/grid_acceptance.json`` (written only into a job
+whose sidecar declares schema 3 and carries no conversion mark, never into a 15-key source job or a converted dataset),
+after the table is printed; a report that cannot be written is named on its own ``report:`` line and fails the run,
+without a traceback. The printed table ends in ``GRID35: PASS`` or ``GRID35: FAIL <n>`` (n failing rows). Exit code 0
+on PASS, 1 on FAIL, 2 when a job directory is missing or the arguments are wrong.
 """
 from __future__ import annotations
 
@@ -81,7 +86,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from bbsim import acceptance_gate, dataset_v2, field_pairing
+from bbsim import acceptance_gate, dataset_v2, field_pairing, schema
 from bbsim.acceptance_rows import RowVerdicts, guard
 from bbsim.acceptance_rows import Refused as _Refused
 from bbsim.acceptance_rows import at_key as _where
@@ -89,8 +94,8 @@ from bbsim.acceptance_rows import get as _get
 from bbsim.acceptance_rows import number as _number
 from bbsim.acceptance_rows import read_json as _read_json
 from bbsim.acceptance_rows import row as _row
-from bbsim.compare import Check
-from bbsim.dataset_v2 import key_text
+from bbsim.compare import POWER_REL, Check
+from bbsim.dataset_v2 import CONVERT_COMMAND, key_text
 from bbsim.manifest import write_json
 from bbsim.naming import dataset_dir_name
 
@@ -103,8 +108,12 @@ INGOING_REL = 1e-9         # IngoingPower within a table and between the jobs
 GRID_PHI_DEG = (0.0, 22.5, 45.0, 67.5, 90.0)                              # OR-036
 GRID_THETA_DEG = (90.0, 105.0, 120.0, 135.0, 150.0, 165.0, 180.0)        # OR-036
 KEY_DEG = dataset_v2.KEY_TOL_DEG
-NEW_MAJOR, REFERENCE_MAJOR = "2", "1"
-# The waveguide table's first six columns, the same labels and positions in schema 1.0 and 2.0.
+NEW_MAJOR, REFERENCE_MAJOR = "3", "1"
+INTERIM_MAJOR = "2"        # read by no checker: converted to 3.0 first (OR-062)
+# The new job's 3.0 header, and the 2.0 one refused naming the converter.
+NEW_COLUMNS = list(dataset_v2.WAVEGUIDE_COLUMNS_V3)
+INTERIM_COLUMNS = list(schema.WAVEGUIDE_COLUMNS_V2)
+# The waveguide table's first six columns, the same labels and positions in schema 1.0 and 3.0.
 LEADING_COLUMNS = ["Freq", "Ephi", "IWavePhi", "IWaveTheta", "OutgoingPower", "IngoingPower"]
 FREQ, EPHI, PHI, THETA, OUTGOING, INGOING = 0, 1, 2, 3, 4, 5
 
@@ -147,6 +156,22 @@ def _finite_or_none(value: float | None) -> float | None:
     return float(value) if value is not None and math.isfinite(value) else None
 
 
+def _major(version: object) -> str | None:
+    return version.split(".")[0] if isinstance(version, str) else None
+
+
+def _conversion_mark(sidecar: Mapping) -> str | None:
+    """Why ``sidecar`` carries a conversion mark (``provenance.converted_from``, or a provenance that cannot be read
+    for one), or None when it carries none."""
+    try:
+        mark = dataset_v2.converted_from(sidecar)
+    except dataset_v2.DatasetV2Error as exc:
+        return f"has a conversion mark that cannot be read ({exc})"
+    if mark is None:
+        return None
+    return f"carries provenance.converted_from (converted from schema_version {mark.get('schema_version')!r})"
+
+
 # --- the result ------------------------------------------------------------------------------------------------------
 
 @dataclass
@@ -161,7 +186,7 @@ class GridResult(RowVerdicts):
     t_rel_tol: float
     checks: list[Check]
     rows: list[dict[str, Any]] = field(default_factory=list)
-    report_target: str | None = None   # <new>/grid_acceptance.json for a declared schema-2 new job, else None
+    report_target: str | None = None   # <new>/grid_acceptance.json for a declared, unconverted 3.0 job, else None
     report: str | None = None          # the JSON written (``write_report``)
     report_error: str | None = None    # why it could not be written
     binding: dict | None = None        # acceptance_gate.binding_block over the bytes the rows read (CDX-038)
@@ -193,7 +218,8 @@ class GridResult(RowVerdicts):
         elif self.report_error:
             report = f"report: {self.report_error}"
         else:
-            report = "report: not written (the new job is not a declared schema-2 job; a 15-key source is never written)"
+            report = ("report: not written (the new job is not a declared schema-3 job the runner wrote; a 15-key "
+                      "source or a converted dataset is never written)")
         return "\n".join(["", report, "", self.verdict])
 
     def format_rows(self) -> str:
@@ -229,8 +255,7 @@ class _Job:
     root: Path
     sidecar: dict = field(default_factory=dict)
     # Per Ephi, the columns this acceptance reads: Freq as strings ("freq"), and as floats Ephi, phi, theta,
-    # IngoingPower and (reference only) OutgoingPower. The new job's stored OutgoingPower, the schema-2 flux, is
-    # never read.
+    # OutgoingPower ("out") and IngoingPower ("in").
     tables: dict[int, dict[str, np.ndarray]] = field(default_factory=dict)
 
     def waveguide(self, ephi: int) -> Path:
@@ -248,6 +273,7 @@ class _Acceptance:
         self.tol = t_rel_tol
         self.rows: list[dict[str, Any]] = []
         self.inputs = acceptance_gate.InputCapture()     # every job file is read through it (CDX-038)
+        self.new_reportable = False      # the new sidecar declares 3.x and carries no conversion mark (schema.declared)
 
     @staticmethod
     def _guard(name: str, step: Any) -> Check:
@@ -304,11 +330,22 @@ class _Acceptance:
                 continue
             version = job.sidecar.get("schema_version")
             declared[job.label] = version
-            if not (isinstance(version, str) and version.split(".")[0] == major):
-                problems.append(f"the {job.label} sidecar {sidecars[0].name} declares schema_version {version!r}; "
-                                f"the {job.label} job must be schema {major}.x")
+            at = f"the {job.label} sidecar {sidecars[0].name}"
+            mark = _conversion_mark(job.sidecar)          # first: a converted dataset is refused as such (OR-062)
+            if mark is not None:
+                problems.append(f"{at} {mark}: a converted dataset is not a job the runner wrote, and is never "
+                                f"accepted as the {job.label} job")
+            elif _major(version) == INTERIM_MAJOR:
+                problems.append(f"{at} declares schema_version {version!r}, the interim 2.x format, which no checker "
+                                f"reads; the {job.label} job must be schema {major}.x, and a 2.x dataset is converted "
+                                f"to 3.0 first with {CONVERT_COMMAND}")
+            elif _major(version) != major:
+                problems.append(f"{at} declares schema_version {version!r}; the {job.label} job must be schema "
+                                f"{major}.x")
+            elif job is self.new:
+                self.new_reportable = True
         return _row("schema.declared", f"the new job declares schema {NEW_MAJOR}.x, the reference schema "
-                    f"{REFERENCE_MAJOR}.x, each in its one sidecar", problems,
+                    f"{REFERENCE_MAJOR}.x, each in its one sidecar and neither converted from 2.0", problems,
                     f"new {declared.get('new')!r}, reference {declared.get('reference')!r}", {"declared": declared})
 
     # -- 2. identity ---------------------------------------------------------------------------------------------
@@ -345,16 +382,15 @@ class _Acceptance:
     # -- 5. tables -----------------------------------------------------------------------------------------------
     def _tables(self) -> Check:
         problems = []
+        columns = {"ephi": EPHI, "phi": PHI, "theta": THETA, "out": OUTGOING, "in": INGOING}
         for job in (self.new, self.reference):
-            columns = {"ephi": EPHI, "phi": PHI, "theta": THETA, "in": INGOING}
-            if job is self.reference:
-                columns["out"] = OUTGOING
+            header = NEW_COLUMNS if job is self.new else None
             for ephi in (0, 1):
                 at = f"the {job.label} Ephi={ephi} waveguide.csv"
                 try:
                     path = job.waveguide(ephi)
-                    raw = self.inputs.parse(path, lambda f, at=at, path=path, columns=columns: self._read_table(
-                        f, at, path, columns))
+                    raw = self.inputs.parse(path, lambda f, at=at, path=path, header=header: self._read_table(
+                        f, at, path, columns, header))
                 except _Refused as exc:
                     problems.append(str(exc))
                     continue
@@ -377,13 +413,21 @@ class _Acceptance:
         summary = "" if problems else "; ".join(
             f"{job.label} {len(job.tables[0]['phi'])} / {len(job.tables[1]['phi'])} rows (Ephi=0 / 1)"
             for job in (self.new, self.reference))
-        return _row("tables", "both polarizations' waveguide.csv of both jobs readable, leading columns "
-                    f"{LEADING_COLUMNS}, every key angle finite", problems, summary)
+        return _row("tables", "both polarizations' waveguide.csv of both jobs readable, the new job's header the 3.0 "
+                    f"columns, leading columns {LEADING_COLUMNS}, every key angle finite", problems, summary)
 
     @staticmethod
-    def _read_table(f: Any, at: str, path: Path, columns: Mapping[str, int]) -> pd.DataFrame:
-        """The header checked, then the columns read, from the one captured copy of the file's bytes."""
+    def _read_table(f: Any, at: str, path: Path, columns: Mapping[str, int],
+                    expected: Sequence[str] | None) -> pd.DataFrame:
+        """The header checked (the whole of it against ``expected`` when given), then the columns read, from the one
+        captured copy of the file's bytes."""
         header = list(pd.read_csv(f, nrows=0).columns)
+        if expected is not None and header != list(expected):
+            if header == INTERIM_COLUMNS:
+                raise _Refused(f"{at} ({path}) carries the 16 columns of 2.0, ending in {INTERIM_COLUMNS[-1]}: the "
+                               f"interim 2.x format is read by no checker; convert the dataset to 3.0 first with "
+                               f"{CONVERT_COMMAND}")
+            raise _Refused(f"{at} ({path}) carries {header}, not the 3.0 columns {list(expected)}")
         if header[:len(LEADING_COLUMNS)] != LEADING_COLUMNS:
             raise _Refused(f"{at} ({path}) begins {header[:len(LEADING_COLUMNS)]}, not {LEADING_COLUMNS}")
         f.seek(0)
@@ -508,39 +552,69 @@ class _Acceptance:
                     f"A I = {next(iter(constants.values()))!r} W in all four tables" if constants else "")
 
     # -- 9. the comparison ---------------------------------------------------------------------------------------
-    def _new_records(self) -> tuple[dict[int, Mapping], dict[int, str], list[str]]:
-        """The new sidecar's transmittance.per_key records at the shared keys, by shared key index; the shared keys
-        whose record is unusable, with why; and what is wrong with the list itself."""
-        where = "the new sidecar's transmittance.per_key"
-        records = _get(self.new.sidecar, "transmittance", "per_key", where="the new sidecar")
-        if not isinstance(records, list):
-            raise _Refused(f"{where} must be a list of per-key records, got {type(records).__name__}")
-        found: dict[int, Mapping] = {}
-        broken: dict[int, str] = {}
-        problems: list[str] = []
-        for i, record in enumerate(records):
-            at = f"{where}[{i}]"
-            if not isinstance(record, Mapping):
-                problems.append(f"{at} is not an object")
+    def _new_records(self) -> dataset_v2.Records:
+        """The new sidecar's records (``dataset_v2.records``: every declared key once, matched by value, its t and dark
+        flag per polarization); a sidecar whose records cannot be read refuses the row."""
+        try:
+            return dataset_v2.records(self.new.sidecar, "the new sidecar")
+        except dataset_v2.DatasetV2Error as exc:
+            raise _Refused(str(exc)) from exc
+
+    def _new_powers(self, records: dataset_v2.Records) -> dict[tuple[int, int], str]:
+        """Per (record position, Ephi), why the new table's OutgoingPower at that key is not its record's (OR-038,
+        OR-062): on a dark key any row not exactly 0; on a lit key a row whose OutgoingPower is not finite, whose
+        IngoingPower is not finite and positive, whose OutgoingPower differs from the key's first row, or that is not
+        the record's t x IngoingPower to ``POWER_REL``. Keys without rows and unusable tables are left to the rows
+        that check them (tables, tables.keys)."""
+        found: dict[tuple[int, int], str] = {}
+        for ephi in (0, 1):
+            table = self.new.tables.get(ephi)
+            if table is None:
                 continue
-            try:
-                key = (_number(record.get("phi_deg"), f"{at}.phi_deg"),
-                       _number(record.get("theta_deg"), f"{at}.theta_deg"))
-            except _Refused as exc:
-                problems.append(str(exc))
-                continue
-            k = dataset_v2.key_position(SHARED_KEYS, *key)
-            if k is None:
-                continue                       # one of the 26 keys the 15-key grid does not have
-            if k in found or k in broken:
-                broken[k] = f"{where} holds two records at {key_text(SHARED_KEYS[k])}"
-                found.pop(k, None)
-            else:
-                found[k] = record
-        for k in range(len(SHARED_KEYS)):
-            if k not in found and k not in broken:
-                broken[k] = f"{where} has no record at {key_text(SHARED_KEYS[k])}"
-        return found, broken, problems
+            index = dataset_v2.key_index(table["phi"], table["theta"], records.keys)
+            for k, key in enumerate(records.keys):
+                rows = np.flatnonzero(index == k)
+                if not rows.size:
+                    continue
+                at = f"the new Ephi={ephi} table at {key_text(key)}"
+                out, inn = table["out"][rows], table["in"][rows]
+                if records.dark[ephi][k]:
+                    nonzero = np.flatnonzero(~(out == 0.0))
+                    if nonzero.size:
+                        j = int(nonzero[0])
+                        found[(k, ephi)] = (f"{at}: the record is dark but OutgoingPower is {float(out[j])!r} W on "
+                                            f"data row {int(rows[j])} ({nonzero.size} of the key's {rows.size} rows), "
+                                            "not exactly 0")
+                    continue
+                t = records.t[ephi][k]
+                bad = np.flatnonzero(~np.isfinite(out))
+                if bad.size:
+                    j = int(bad[0])
+                    found[(k, ephi)] = (f"{at}: OutgoingPower {float(out[j])!r} W on data row {int(rows[j])} is not "
+                                        "finite")
+                    continue
+                bad = np.flatnonzero(~(np.isfinite(inn) & (inn > 0.0)))
+                if bad.size:
+                    j = int(bad[0])
+                    found[(k, ephi)] = (f"{at}: IngoingPower {float(inn[j])!r} W on data row {int(rows[j])} is not a "
+                                        "finite positive number")
+                    continue
+                varies = np.flatnonzero(out != out[0])
+                if varies.size:
+                    j = int(varies[0])
+                    found[(k, ephi)] = (f"{at}: OutgoingPower varies within the key, {float(out[0])!r} W on data row "
+                                        f"{int(rows[0])} and {float(out[j])!r} W on data row {int(rows[j])}")
+                    continue
+                expected = t * inn
+                rel = np.abs(out - expected) / expected
+                off = np.flatnonzero(~(rel <= POWER_REL))
+                if off.size:
+                    j = int(off[0])
+                    found[(k, ephi)] = (f"{at}: OutgoingPower {float(out[j])!r} W on data row {int(rows[j])} is not "
+                                        f"the sidecar's t * IngoingPower = {t!r} * {float(inn[j])!r} = "
+                                        f"{float(expected[j])!r} W (relative difference {float(rel[j]):.3g}, limit "
+                                        f"{POWER_REL:g})")
+        return found
 
     def _t_ref(self, ephi: int, key: tuple[float, float]) -> float:
         job = self.reference
@@ -558,27 +632,32 @@ class _Acceptance:
             raise _Refused(f"the reference OutgoingPower {float(out[0])!r} W is negative")
         return float(out[0]) / float(inn[0])
 
-    def _t_new(self, ephi: int, key: tuple[float, float], record: Mapping) -> float:
-        at = f"the new sidecar's transmittance.per_key at {key_text(key)}"
-        polarizations = record.get("polarizations")
-        if not isinstance(polarizations, Mapping) or str(ephi) not in polarizations:
-            raise _Refused(f"{at} has no polarization {str(ephi)!r}")
-        absolute = _number(_get(polarizations[str(ephi)], "outgoing_power_abs_re_s_w", where=at),
-                           f"{at}: outgoing_power_abs_re_s_w[{ephi}]")
-        if absolute < 0.0:
-            raise _Refused(f"{at}: outgoing_power_abs_re_s_w[{ephi}] {absolute!r} W is negative")
+    def _t_new(self, ephi: int, key: tuple[float, float], records: dataset_v2.Records,
+               powers: Mapping[tuple[int, int], str]) -> float:
+        """OutgoingPower / IngoingPower from the new table's first row at ``key``, once its powers agree with the
+        sidecar's record there (``_new_powers``): exactly 0 on a dark key."""
+        k = dataset_v2.key_position(records.keys, *key)
+        if k is None:
+            raise _Refused(f"the new sidecar's transmittance.per_key has no record at {key_text(key)}")
+        if (k, ephi) in powers:
+            raise _Refused(powers[(k, ephi)])
         if ephi not in self.new.tables:
             raise _Refused(f"the new Ephi={ephi} table is not usable (tables)")
         rows = self._key_rows(self.new, ephi, key)
         if not rows.size:
             raise _Refused(f"the new Ephi={ephi} table has no rows at {key_text(key)}")
-        inn = float(self.new.tables[ephi]["in"][rows[0]])
-        if not (math.isfinite(inn) and inn > 0.0):
+        table = self.new.tables[ephi]
+        inn = float(table["in"][rows[0]])
+        if not (math.isfinite(inn) and inn > 0.0):         # a dark key's IngoingPower is not checked above
             raise _Refused(f"the new IngoingPower {inn!r} W is not a finite positive number")
-        return absolute / inn
+        return float(table["out"][rows[0]]) / inn
 
     def _transmittance(self) -> Check:
-        records, broken, problems = self._new_records()
+        records = self._new_records()
+        powers = self._new_powers(records)
+        shared = {k for k, key in enumerate(records.keys) if dataset_v2.key_position(SHARED_KEYS, *key) is not None}
+        # A key the reference does not have is reported here; a shared key's problem goes on its comparison row.
+        problems = [problem for (k, _), problem in sorted(powers.items()) if k not in shared]
         values: dict[tuple[int, int], tuple[float | None, float | None, str | None]] = {}
         for k, key in enumerate(SHARED_KEYS):
             for ephi in (0, 1):
@@ -588,13 +667,10 @@ class _Acceptance:
                     t_ref = self._t_ref(ephi, key)
                 except _Refused as exc:
                     notes.append(str(exc))
-                if k in broken:
-                    notes.append(broken[k])
-                else:
-                    try:
-                        t_new = self._t_new(ephi, key, records[k])
-                    except _Refused as exc:
-                        notes.append(str(exc))
+                try:
+                    t_new = self._t_new(ephi, key, records, powers)
+                except _Refused as exc:
+                    notes.append(str(exc))
                 values[(k, ephi)] = (t_new, t_ref, "; ".join(notes) or None)
         largest = {}
         for ephi in (0, 1):
@@ -633,12 +709,13 @@ class _Acceptance:
                                   "t_new": _finite_or_none(t_new), "t_ref": _finite_or_none(t_ref),
                                   "rel_diff": _finite_or_none(rel), "status": status, "note": note})
         return _row("transmittance.shared_keys",
-                    f"T_new = |Re S| / IngoingPower (new sidecar) against T_ref = OutgoingPower / IngoingPower "
-                    f"(reference), no c_k and no flux: |T_new - T_ref| <= {self.tol:g} T_ref where T_ref >= "
-                    f"{NOISE_REL:g} of the polarization's largest", failures,
+                    f"the new table's OutgoingPower its sidecar's t * IngoingPower at every key (to {POWER_REL:g}, "
+                    f"exactly 0 when dark), then T = OutgoingPower / IngoingPower on both sides, no flux: "
+                    f"|T_new - T_ref| <= {self.tol:g} T_ref where T_ref >= {NOISE_REL:g} of the polarization's largest",
+                    failures,
                     f"{counts['PASS']} compared within {self.tol:g}, {counts['noise']} below the band reported as "
-                    "noise" + (f" ({noted} with T_new above it, noted on the row)" if noted else ""), {"largest_t_ref": {str(e): _finite_or_none(v) for e, v in largest.items()},
-                              "counts": counts})
+                    "noise" + (f" ({noted} with T_new above it, noted on the row)" if noted else ""),
+                    {"largest_t_ref": {str(e): _finite_or_none(v) for e, v in largest.items()}, "counts": counts})
 
 
 # --- entry points ----------------------------------------------------------------------------------------------------
@@ -657,9 +734,10 @@ def write_report(result: GridResult) -> None:
 
 
 def compare(new_job: Path, reference_job: Path, t_rel_tol: float = T_REL_TOL, write: bool = True) -> GridResult:
-    """Accept ``new_job`` (schema 2, 35 keys) against ``reference_job`` (schema 1, 15 keys) at the nine shared keys
+    """Accept ``new_job`` (schema 3, 35 keys) against ``reference_job`` (schema 1, 15 keys) at the nine shared keys
     and, with ``write``, write ``<new_job>/grid_acceptance.json`` (``write_report``); only into a job whose sidecar
-    declares schema 2, so that a swapped call never writes into a 15-key source job.
+    declares schema 3 and carries no conversion mark, so that a swapped call never writes into a 15-key source job
+    and nothing is written into a converted dataset (OR-062).
 
     Raises ``FileNotFoundError`` when a job directory is missing and ``ValueError`` for a tolerance that is not a
     finite positive number (usage errors); every problem with the jobs' contents becomes a failing row instead.
@@ -673,8 +751,7 @@ def compare(new_job: Path, reference_job: Path, t_rel_tol: float = T_REL_TOL, wr
         raise ValueError(f"t_rel_tol must be a finite positive number, got {t_rel_tol!r}")
     acceptance = _Acceptance(new_job, reference_job, float(t_rel_tol))
     checks = acceptance.run()
-    version = acceptance.new.sidecar.get("schema_version")
-    target = new_job / REPORT_NAME if isinstance(version, str) and version.split(".")[0] == NEW_MAJOR else None
+    target = new_job / REPORT_NAME if acceptance.new_reportable else None
     result = GridResult(str(new_job), str(reference_job), float(t_rel_tol), checks, acceptance.rows,
                         report_target=None if target is None else str(target),
                         binding=acceptance_gate.binding_block("grid_acceptance", new_job, reference_job,
@@ -686,7 +763,9 @@ def compare(new_job: Path, reference_job: Path, t_rel_tol: float = T_REL_TOL, wr
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m bbsim.grid_acceptance", description=__doc__.splitlines()[0])
-    parser.add_argument("--new", type=Path, required=True, help="the schema-2 job on the 35-key grid")
+    parser.add_argument("--new", type=Path, required=True,
+                        help="the 3.0 job on the 35-key grid, as the runner wrote it (a 2.0 or converted dataset is "
+                             "refused)")
     parser.add_argument("--reference", type=Path, required=True,
                         help="the schema-1 job on the 15-key grid (job_tight1 for the cracks, job_reference1 for the "
                              "round gap)")
