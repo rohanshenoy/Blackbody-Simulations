@@ -4,23 +4,30 @@ Schema, keys, grids and IngoingPower must match; transmission must agree within
 tolerance; field distributions are reported (warning only) because solver
 versions differ.
 
-Both dataset schemas are read (HF-052). A directory's schema comes from the dataset sidecar
-beside it (``<stem>.dataset.json`` next to ``<stem>_Ephi=<n>``, as a job root and an assembled tree hold it), else from
-its waveguide.csv column list (``dataset_schema``); anything else fails a check and is never guessed.
+Two dataset schemas are read, 1.0 and 3.0 (OR-062). A directory's schema comes from the dataset sidecar beside it
+(``<stem>.dataset.json`` next to ``<stem>_Ephi=<n>``, as a job root and an assembled tree hold it), else from its
+waveguide.csv column list (``dataset_schema``); anything else fails a check and is never guessed. The 3.0 labels are the
+1.0 labels in another order, so a table carrying them is read only with its sidecar. A 2.x dataset (its sidecar, or the
+16-column header ending in InterceptFactor) is refused, and the refusal names the converter: it is converted to 3.0
+first (``python -m bbsim.convert_dataset``), never read as it is.
+
+On both schemas T = OutgoingPower / IngoingPower per key, and the six exit-field values are compared by position with
+no factor (a 3.0 table stores the fields as exported).
 
 - Two 1.0 directories are compared as before.
-- Two 2.0 directories are compared natively: OutgoingPower is the exit flux, T = OutgoingPower / (IngoingPower *
-  InterceptFactor) per key (OR-034), and the W-scaled fields and InterceptFactor are compared as stored.
-- A 2.0 directory against a 1.0 one is compared through the 2.0 side's legacy view (``legacy_view``: the |Re S|
-  numerator back in OutgoingPower, the fields divided by W, the 1.0 labels, no InterceptFactor), and the result is
-  marked ``mixed_schema``.
+- Two 3.0 directories are compared natively, the fields taken by slot.
+- A 3.0 directory against a 1.0 one is compared through the 3.0 side's ``raw_view`` (the 1.0 labels over the unchanged
+  positions), and the result is marked ``mixed_schema``. A 3.0 dark record (OutgoingPower exactly 0) against a 1.0 T at
+  or above ``t_noise_floor`` fails, whatever the tolerances.
 
-Two gates come before any value is compared. Every numeric column of every table must hold finite numbers (CDX-030):
-a NaN, an infinity or a non-numeric entry fails the comparison and is named by table, column, row and key, instead of
-leaving a perfect-match default in a metric. And every dark record of a 2.0 directory must have t_flux exactly 0 in
-the sidecar and OutgoingPower exactly 0 on every row of its key (OR-038); a contradiction fails the comparison, naming
-key, polarization and value, before any legacy view or dark masking, and T is never repaired. Exit fields of a 2.0
-table are read by position, never by label (HF-038).
+Two gates come before any value is compared, and before any shared-key selection. Every numeric column of every table
+must hold finite numbers (CDX-030): a NaN, an infinity or a non-numeric entry fails the comparison and is named by
+table, column, row and key, instead of leaving a perfect-match default in a metric. And every 3.0 table must agree with
+its sidecar's records (``dataset_v2.records``): every row at a declared key and every key with rows, one polarization,
+IngoingPower finite and positive, every lit record's OutgoingPower constant within its key and equal to t * IngoingPower
+to ``POWER_REL``, and every dark record's OutgoingPower exactly 0 on every row of its key (OR-038). A contradiction fails
+the comparison, naming key, polarization and value; T is never repaired. Exit fields of a 3.0 table are read by
+position, never by label (HF-038).
 """
 from __future__ import annotations
 
@@ -35,16 +42,18 @@ import numpy as np
 import pandas as pd
 
 from bbsim import dataset_v2
-from bbsim.dataset_v2 import DatasetV2Error, key_text
+from bbsim.dataset_v2 import CONVERT_COMMAND, WAVEGUIDE_COLUMNS_V3, DatasetV2Error, key_text
 from bbsim.extract import ExitGrid
 from bbsim.schema import (EXIT_FIELD_SLOTS, FAR_FIELD_COLUMNS, INTERCEPT_FACTOR, KEY_COLUMNS, WAVEGUIDE_COLUMNS,
                           WAVEGUIDE_COLUMNS_V2)
 
-SCHEMA_1, SCHEMA_2 = "1.0", "2.0"
-_COLUMNS_BY_SCHEMA = {SCHEMA_1: list(WAVEGUIDE_COLUMNS), SCHEMA_2: list(WAVEGUIDE_COLUMNS_V2)}
+SCHEMA_1, SCHEMA_3 = "1.0", "3.0"
+_COLUMNS_BY_SCHEMA = {SCHEMA_1: list(WAVEGUIDE_COLUMNS), SCHEMA_3: list(WAVEGUIDE_COLUMNS_V3)}
 SIDECAR_SUFFIX = ".dataset.json"
 _EPHI_DIR = re.compile(r"^(?P<stem>.+)_Ephi=(?P<ephi>[0-9]+)$")
-_OUTGOING = WAVEGUIDE_COLUMNS_V2.index("OutgoingPower")      # the same position in 1.0
+_OUTGOING = WAVEGUIDE_COLUMNS_V3.index("OutgoingPower")      # the same position in 1.0
+_INGOING = WAVEGUIDE_COLUMNS_V3.index("IngoingPower")
+POWER_REL = 1e-12      # a lit 3.0 record's OutgoingPower against its sidecar's t * IngoingPower (OR-062)
 MAX_LISTED = 5
 
 
@@ -67,8 +76,6 @@ class Tolerances:
     pair_lit_ratio: float = 1e-2   # above this fraction both polarizations are lit; in between a key is not judged
                                    # for rho, so two solves straddling one threshold near a cutoff do not fail.
                                    # Legacy 500 GHz margins: lit keys >= 0.945, dark keys <= 1.9e-8.
-    intercept_rel: float = 1e-12   # 2.0 InterceptFactor, candidate against reference: c_k comes from the declared
-                                   # grid and is written at full precision (OR-034)
 
 
 @dataclass
@@ -86,7 +93,7 @@ class ComparisonResult:
     reference: str
     checks: list[Check]
     tolerances: dict = field(default_factory=dict)
-    mixed_schema: bool = False     # a 2.0 side compared through its legacy view against a 1.0 side
+    mixed_schema: bool = False     # a 3.0 side compared through its raw view against a 1.0 side
     schemas: dict = field(default_factory=dict)
 
     @property
@@ -103,7 +110,7 @@ class ComparisonResult:
         lines = [f"candidate: {self.candidate}", f"reference: {self.reference}"]
         if self.schemas:
             lines.append("schemas: " + ", ".join(f"{k} {v}" for k, v in self.schemas.items())
-                         + (" (mixed: the 2.0 side is compared through its legacy view)" if self.mixed_schema else ""))
+                         + (" (mixed: the 3.0 side is read under the 1.0 labels)" if self.mixed_schema else ""))
         lines += [f"tolerances: {tol}", ""]
         for c in self.checks:
             status = "PASS" if c.passed else ("FAIL" if c.severity == "fail" else "WARN")
@@ -152,37 +159,77 @@ def _read_sidecar(path: Path) -> dict:
     return data
 
 
+def _is_major(version: object, major: int) -> bool:
+    """A version string of the family ``major``: "3" or "3.<anything>"."""
+    return isinstance(version, str) and (version == str(major) or version.startswith(f"{major}."))
+
+
+def _interim(what: str) -> ComparisonInputError:
+    return ComparisonInputError(f"{what}: the interim 2.x format is read by no checker; convert the dataset to 3.0 "
+                                f"first with {CONVERT_COMMAND}")
+
+
+def _refuse_interim(sidecar: Mapping | None, source: object) -> None:
+    """Refuse a sidecar declaring a 2.x schema_version (OR-062), naming the converter."""
+    declared = sidecar.get("schema_version") if isinstance(sidecar, Mapping) else None
+    if _is_major(declared, 2):
+        raise _interim(f"the sidecar {source} declares schema_version {declared!r}")
+
+
+def _refuse_interim_header(columns: list[str], table: object) -> None:
+    """Refuse the 16-column 2.0 header ending in InterceptFactor (OR-062), naming the converter."""
+    if list(columns) == list(WAVEGUIDE_COLUMNS_V2):
+        raise _interim(f"{table} carries the 16 columns of 2.0, ending in {INTERCEPT_FACTOR}")
+
+
+def _schema(header: list[str], sidecar: Mapping | None, table: object, source: object) -> str:
+    """The schema, "1.0" or "3.0", of a table whose header is ``header``, read with ``sidecar`` (None when there is
+    none). In this order: a 2.x sidecar and the 2.0 header are refused naming the converter; a table without a sidecar
+    is 1.0 by its header, and a 3.0 header without one is refused (its labels are the 1.0 labels in another order); a
+    sidecar's ``schema_version`` must be "1.0" or 3.x and the header that schema's column list. Raises
+    ``ComparisonInputError``."""
+    _refuse_interim(sidecar, source)
+    _refuse_interim_header(header, table)
+    by_header = next((v for v, columns in _COLUMNS_BY_SCHEMA.items() if header == columns), None)
+    if sidecar is None:
+        if by_header == SCHEMA_3:
+            raise ComparisonInputError(f"{table} carries the 3.0 column list and no dataset sidecar is beside it: a 3.0 "
+                                       "table is read only with its sidecar (its records' t and dark flags)")
+        if by_header is None:
+            raise ComparisonInputError(f"{table} carries neither the 1.0 nor the 3.0 column list and no dataset "
+                                       f"sidecar declares its schema: {header}")
+        return by_header
+    declared = sidecar.get("schema_version")
+    if declared == SCHEMA_1:
+        version = SCHEMA_1
+    elif _is_major(declared, 3):
+        version = SCHEMA_3
+    else:
+        raise ComparisonInputError(f"the sidecar {source} declares schema_version {declared!r}: expected "
+                                   f"{SCHEMA_1!r} or 3.x")
+    if by_header != version:
+        found = f"the {by_header} column list" if by_header else f"neither column list ({header})"
+        raise ComparisonInputError(f"the sidecar {source} declares schema {declared} but {table} carries {found}")
+    return version
+
+
 def _resolve(directory: Path) -> tuple[str, dict | None, Path | None]:
     """(schema, sidecar or None, sidecar path or None) of one dataset directory; see ``dataset_schema``."""
     d = Path(directory)
     header = _header(d)
-    by_header = next((v for v, columns in _COLUMNS_BY_SCHEMA.items() if header == columns), None)
     path = sidecar_path(d)
-    if path is None:
-        if by_header is None:
-            raise ComparisonInputError(
-                f"{d / 'waveguide.csv'} carries neither the 1.0 nor the 2.0 column list and no dataset sidecar beside "
-                f"{d} declares its schema: {header}")
-        return by_header, None, None
-    sidecar = _read_sidecar(path)
-    declared = sidecar.get("schema_version")
-    if not isinstance(declared, str) or declared not in _COLUMNS_BY_SCHEMA:
-        raise ComparisonInputError(f"the sidecar {path} declares schema_version {declared!r}: expected "
-                                   f"{SCHEMA_1!r} or {SCHEMA_2!r}")
-    if by_header != declared:
-        found = f"the {by_header} column list" if by_header else f"neither column list ({header})"
-        raise ComparisonInputError(f"the sidecar {path} declares schema {declared} but {d / 'waveguide.csv'} "
-                                   f"carries {found}")
-    return declared, sidecar, path
+    sidecar = _read_sidecar(path) if path is not None else None
+    return _schema(header, sidecar, d / "waveguide.csv", path), sidecar, path
 
 
 def dataset_schema(directory: Path) -> str:
-    """The schema of a dataset directory, "1.0" or "2.0": the ``schema_version`` of the dataset sidecar beside it when
-    there is one, else what its waveguide.csv column list is (the 15 1.0 columns, or the 16 2.0 columns ending in
-    InterceptFactor).
+    """The schema of a dataset directory, "1.0" or "3.0": the ``schema_version`` of the dataset sidecar beside it when
+    there is one ("1.0", or "3" or "3.x"), else "1.0" when its waveguide.csv carries the 1.0 column list.
 
-    Raises ``ComparisonInputError`` for anything else: an unknown version, a header that is neither list, or a
-    sidecar that the header contradicts. The comparisons turn that into a failing check; the schema is never guessed.
+    Raises ``ComparisonInputError`` for anything else: a 2.x sidecar or the 16-column 2.0 header (the message ends by
+    naming the converter, before any other problem is reported), the 3.0 column list without a sidecar, an unknown
+    version, a header that is neither list, or a sidecar that the header contradicts. The comparisons turn that into a
+    failing check; the schema is never guessed.
     """
     return _resolve(directory)[0]
 
@@ -193,9 +240,9 @@ def _schema_check(name: str, problems: list[str], versions: dict[str, str], mixe
     else:
         detail = f"candidate {versions['candidate']}, reference {versions['reference']}"
         if mixed:
-            detail += ": mixed, the 2.0 side is compared through its legacy view"
-        elif versions["candidate"] == SCHEMA_2:
-            detail += ": native schema-2 comparison"
+            detail += ": mixed, the 3.0 side is read under the 1.0 labels"
+        elif versions["candidate"] == SCHEMA_3:
+            detail += ": native schema-3 comparison"
     return Check(name, not problems, "fail", detail,
                  {"schemas": dict(versions), "mixed_schema": mixed, "failures": list(problems)})
 
@@ -248,7 +295,7 @@ def _check_finite(name: str, tables: list[tuple[str, pd.DataFrame]]) -> Check:
     return _listing(name, problems, "every numeric value is finite")
 
 
-# --- Schema 2: the sidecar's per-key records and the dark rule (OR-034, OR-038) ---------------------------------------
+# --- Schema 3: the sidecar's per-key records, the power pair and the dark rule (OR-062, OR-038) ----------------------
 
 def _get(mapping: object, *path: str, where: str) -> Any:
     try:
@@ -257,83 +304,15 @@ def _get(mapping: object, *path: str, where: str) -> Any:
         raise ComparisonInputError(str(exc)) from exc
 
 
-def _number(value: object, where: str, positive: bool = False, nonnegative: bool = False) -> float:
-    """``dataset_v2.finite_number``, refused as this module refuses, with an optional sign condition."""
+def _records(sidecar: Mapping, where: str) -> dataset_v2.Records:
+    """``dataset_v2.records``, refused as this module refuses (a 2.x sidecar's message ends naming the converter)."""
     try:
-        number = dataset_v2.finite_number(value, where)
+        return dataset_v2.records(sidecar, where)
     except DatasetV2Error as exc:
         raise ComparisonInputError(str(exc)) from exc
-    if (positive and number <= 0.0) or (nonnegative and number < 0.0):
-        raise ComparisonInputError(f"{where} must be {'positive' if positive else 'non-negative'}, got {value!r}")
-    return number
 
 
-@dataclass(frozen=True)
-class _V2Records:
-    """A 2.0 sidecar's per-key records, by declared key: c_k, and per polarization t_flux, |Re S|, W and dark."""
-
-    keys: list[tuple[float, float]]
-    c_k: list[float]
-    t_flux: dict[int, list[float]]
-    abs_re_s: dict[int, list[float]]
-    scale: dict[int, list[float]]
-    dark: dict[int, list[bool]]
-
-
-def _v2_records(sidecar: Mapping, where: str) -> _V2Records:
-    """``transmittance.per_key`` and ``exit_field.scale.per_key``, checked: one record per key in each list, the same
-    keys (within 1e-9 deg), every number finite, W positive, |Re S| non-negative, the dark flags booleans."""
-    per_key = _get(sidecar, "transmittance", "per_key", where=where)
-    scale = _get(sidecar, "exit_field", "scale", "per_key", where=where)
-    if not isinstance(per_key, list) or not isinstance(scale, list) or not per_key:
-        raise ComparisonInputError(f"{where}: transmittance.per_key and exit_field.scale.per_key must be non-empty "
-                                   "lists")
-    keys: list[tuple[float, float]] = []
-    c_k: list[float] = []
-    t_flux: dict[int, list[float]] = {0: [], 1: []}
-    abs_re_s: dict[int, list[float]] = {0: [], 1: []}
-    for i, rec in enumerate(per_key):
-        at = f"{where} transmittance.per_key[{i}]"
-        key = (_number(_get(rec, "phi_deg", where=at), f"{at}.phi_deg"),
-               _number(_get(rec, "theta_deg", where=at), f"{at}.theta_deg"))
-        if dataset_v2.key_position(keys, *key) is not None:
-            raise ComparisonInputError(f"{at}: a second record at {key_text(key)}")
-        keys.append(key)
-        c_k.append(_number(_get(rec, "c_k", where=at), f"{at}.c_k", positive=True))
-        pols = _get(rec, "polarizations", where=at)
-        if not isinstance(pols, Mapping) or set(pols) != {"0", "1"}:
-            raise ComparisonInputError(f"{at}.polarizations must hold exactly '0' and '1'")
-        for e in (0, 1):
-            t_flux[e].append(_number(_get(pols[str(e)], "t_flux", where=f"{at}.polarizations.{e}"),
-                                     f"{at}.polarizations.{e}.t_flux"))
-            abs_re_s[e].append(_number(_get(pols[str(e)], "outgoing_power_abs_re_s_w", where=f"{at}.polarizations.{e}"),
-                                       f"{at}.polarizations.{e}.outgoing_power_abs_re_s_w", nonnegative=True))
-    w: dict[int, list[float | None]] = {e: [None] * len(keys) for e in (0, 1)}
-    dark: dict[int, list[bool | None]] = {e: [None] * len(keys) for e in (0, 1)}
-    for i, rec in enumerate(scale):
-        at = f"{where} exit_field.scale.per_key[{i}]"
-        key = (_number(_get(rec, "phi_deg", where=at), f"{at}.phi_deg"),
-               _number(_get(rec, "theta_deg", where=at), f"{at}.theta_deg"))
-        k = dataset_v2.key_position(keys, *key)
-        if k is None:
-            raise ComparisonInputError(f"{at}: {key_text(key)} has no transmittance.per_key record")
-        if w[0][k] is not None:
-            raise ComparisonInputError(f"{at}: a second record at {key_text(key)}")
-        for e in (0, 1):
-            w[e][k] = _number(_get(rec, f"w{e}", where=at), f"{at}.w{e}", positive=True)
-            flag = _get(rec, f"dark{e}", where=at)
-            if not isinstance(flag, bool):
-                raise ComparisonInputError(f"{at}.dark{e} must be true or false, got {flag!r}")
-            dark[e][k] = flag
-    missing = [keys[k] for k in range(len(keys)) if w[0][k] is None]
-    if missing:
-        raise ComparisonInputError(f"{where}: exit_field.scale.per_key lacks {key_text(missing[0])} "
-                                   f"({len(missing)} key(s) missing)")
-    return _V2Records(keys, c_k, t_flux, abs_re_s, {e: [float(v) for v in w[e]] for e in (0, 1)},
-                      {e: [bool(v) for v in dark[e]] for e in (0, 1)})
-
-
-def _row_index(df: pd.DataFrame, records: _V2Records, where: str) -> np.ndarray:
+def _row_index(df: pd.DataFrame, records: dataset_v2.Records, where: str) -> np.ndarray:
     """``dataset_v2.row_keys`` against the sidecar's keys: every row at one declared key, every key with rows."""
     try:
         return dataset_v2.row_keys(df, records.keys, where)
@@ -355,30 +334,71 @@ def _ephi_of(df: pd.DataFrame, directory: Path | None, where: str) -> int:
     return ephi
 
 
-def _dark_contradictions(df: pd.DataFrame, records: _V2Records, index: np.ndarray, ephi: int,
+def _dark_keys(records: dataset_v2.Records, ephi: int) -> list[tuple[float, float]]:
+    return [key for k, key in enumerate(records.keys) if records.dark[ephi][k]]
+
+
+def _dark_contradictions(df: pd.DataFrame, records: dataset_v2.Records, index: np.ndarray, ephi: int,
                          where: str) -> list[str]:
-    """OR-038: a dark record needs t_flux exactly 0 and OutgoingPower exactly 0 on every row of its key. One message
-    per contradiction, naming key, polarization and value; nothing is repaired."""
+    """OR-038: a dark record (t exactly 0, which ``dataset_v2.records`` enforces) needs OutgoingPower exactly 0 on
+    every row of its key. One message per contradiction, naming key, polarization and value; nothing is repaired."""
     power = df.iloc[:, _OUTGOING].to_numpy(dtype=float)
     problems = []
     for k, key in enumerate(records.keys):
         if not records.dark[ephi][k]:
             continue
-        at = f"{where} Ephi={ephi} at {key_text(key)}"
-        t = records.t_flux[ephi][k]
-        if t != 0.0:
-            problems.append(f"{at}: dark{ephi} is true but the sidecar's t_flux is {t!r}, not exactly 0")
         rows = np.flatnonzero(index == k)
         nonzero = np.flatnonzero(power[rows] != 0.0)
         if nonzero.size:
             j = int(nonzero[0])
-            problems.append(f"{at}: dark{ephi} is true but OutgoingPower is {float(power[rows[j]])!r} on data row "
-                            f"{int(rows[j])} (row {j + 1} of the key's {rows.size}; {nonzero.size} nonzero), not "
-                            "exactly 0")
+            problems.append(f"{where} Ephi={ephi} at {key_text(key)}: dark{ephi} is true but OutgoingPower is "
+                            f"{float(power[rows[j]])!r} on data row {int(rows[j])} (row {j + 1} of the key's "
+                            f"{rows.size}; {nonzero.size} nonzero), not exactly 0")
     return problems
 
 
-def _v2_lattice(sidecar: Mapping, where: str) -> tuple[str, ExitGrid]:
+def _lit_powers(df: pd.DataFrame, records: dataset_v2.Records, index: np.ndarray, ephi: int, where: str) -> None:
+    """IngoingPower finite and positive on every row; per lit record, OutgoingPower finite, positive, constant within
+    its key and equal to the sidecar's t * IngoingPower to ``POWER_REL`` (OR-062). ``ComparisonInputError`` on the
+    first contradiction, naming key, polarization, row and values."""
+    incoming = df.iloc[:, _INGOING].to_numpy(dtype=float)
+    outgoing = df.iloc[:, _OUTGOING].to_numpy(dtype=float)
+    bad = np.flatnonzero(~(np.isfinite(incoming) & (incoming > 0.0)))
+    if bad.size:
+        i = int(bad[0])
+        raise ComparisonInputError(f"{where} Ephi={ephi} at {key_text(records.keys[index[i]])}: IngoingPower "
+                                   f"{float(incoming[i])!r} on data row {i} must be finite and positive "
+                                   f"({bad.size} row(s))")
+    for k, key in enumerate(records.keys):
+        if records.dark[ephi][k]:
+            continue
+        at = f"{where} Ephi={ephi} at {key_text(key)}"
+        rows = np.flatnonzero(index == k)
+        out = outgoing[rows]
+        bad = np.flatnonzero(~(np.isfinite(out) & (out > 0.0)))
+        if bad.size:
+            j = int(bad[0])
+            raise ComparisonInputError(f"{at}: the record is lit but OutgoingPower is {float(out[j])!r} on data row "
+                                       f"{int(rows[j])}: it must be finite and positive")
+        varies = np.flatnonzero(out != out[0])
+        if varies.size:
+            j = int(varies[0])
+            raise ComparisonInputError(f"{at}: OutgoingPower varies within the key, {float(out[0])!r} on data row "
+                                       f"{int(rows[0])} and {float(out[j])!r} on data row {int(rows[j])} "
+                                       f"({varies.size} row(s) differ)")
+        t = records.t[ephi][k]
+        expected = t * incoming[rows]
+        rel = np.abs(out - expected) / expected
+        off = np.flatnonzero(~(rel <= POWER_REL))
+        if off.size:
+            j = int(off[0])
+            raise ComparisonInputError(f"{at}: OutgoingPower {float(out[j])!r} on data row {int(rows[j])} is not the "
+                                       f"sidecar's t * IngoingPower = {t!r} * {float(incoming[rows[j]])!r} = "
+                                       f"{float(expected[j])!r} (relative difference {float(rel[j]):.3g}, limit "
+                                       f"{POWER_REL:g})")
+
+
+def _declared_lattice(sidecar: Mapping, where: str) -> tuple[str, ExitGrid]:
     """The exit cross-section's shape and the declared lattice (``dataset_v2.declared_grid``, the parser the re-export
     acceptance uses, so both refuse the same grids). ``exit_field.quadrature`` must be the shape's; a rectangle's
     weights come from each point's node on the lattice, a disc's are 1 (HF-040)."""
@@ -398,86 +418,84 @@ def _v2_lattice(sidecar: Mapping, where: str) -> tuple[str, ExitGrid]:
 
 
 @dataclass
-class _V2Table:
-    """One 2.0 directory, checked: its sidecar's records, the key of every row, its polarization."""
+class _V3Table:
+    """One 3.0 directory, checked: its sidecar's records, the key of every row, its polarization."""
 
     sidecar: dict
-    records: _V2Records
+    records: dataset_v2.Records
     index: np.ndarray
     ephi: int
 
 
-def _v2_table(df: pd.DataFrame, sidecar: dict | None, path: Path | None, directory: Path | None, where: str,
-              intercept_rel: float = Tolerances.intercept_rel) -> _V2Table:
-    """One 2.0 table read with its sidecar: the per-key records, every row's key, the polarization, and every row's
-    InterceptFactor equal to its key's ``transmittance.per_key`` c_k to ``intercept_rel`` (OR-034); a zero or
-    mismatched InterceptFactor is refused here, before any T is formed."""
+def _v3_table(df: pd.DataFrame, sidecar: dict | None, path: Path | None, directory: Path | None,
+              where: str) -> _V3Table:
+    """One 3.0 table read with its sidecar: the 3.0 column list, the sidecar's records (``dataset_v2.records``: keys
+    matched to the excitation axes, t and dark per record), every row's key, the polarization, and the power pair
+    (``_lit_powers``); refused here, before any T is formed. A dark record's zeros are ``_dark_contradictions``'."""
+    _refuse_interim(sidecar, path or "beside the table")
+    _refuse_interim_header(list(df.columns), where)
+    if list(df.columns) != list(WAVEGUIDE_COLUMNS_V3):
+        raise ComparisonInputError(f"{where} must carry the 3.0 columns {list(WAVEGUIDE_COLUMNS_V3)}, got "
+                                   f"{list(df.columns)}")
     if sidecar is None:
-        raise ComparisonInputError(f"{where}: no dataset sidecar beside {directory}; a 2.0 table is read only with "
-                                   "its sidecar (dark flags, W, |Re S|, the declared grid)")
-    records = _v2_records(sidecar, f"the sidecar {path}" if path else "the sidecar")
+        beside = f" beside {directory}" if directory is not None else ""
+        raise ComparisonInputError(f"{where}: no dataset sidecar{beside}; a 3.0 table is read only with its sidecar "
+                                   "(its records' t and dark flags, the declared grid)")
+    records = _records(sidecar, f"the sidecar {path}" if path else "the sidecar")
     index = _row_index(df, records, where)
     ephi = _ephi_of(df, directory, where)
-    c = np.asarray(records.c_k, dtype=float)[index]
-    f = df[INTERCEPT_FACTOR].to_numpy(dtype=float)
-    rel = np.abs(f - c) / c
-    bad = np.flatnonzero(~(f > 0.0) | ~(rel <= intercept_rel))
-    if bad.size:
-        i = int(bad[0])
-        raise ComparisonInputError(
-            f"{where} Ephi={ephi} at {key_text(records.keys[index[i]])}: InterceptFactor {float(f[i])!r} on data row "
-            f"{i} against the sidecar's c_k {float(c[i])!r} (relative difference {float(rel[i]):.3g}, limit "
-            f"{intercept_rel:g}; {bad.size} row(s))")
-    return _V2Table(sidecar, records, index, ephi)
+    _lit_powers(df, records, index, ephi, where)
+    return _V3Table(sidecar, records, index, ephi)
 
 
-def check_v2_waveguide(df: pd.DataFrame, sidecar: dict | None, where: str = "the 2.0 waveguide table") -> None:
-    """Raise ``ComparisonInputError`` unless a 2.0 waveguide table is consistent with its sidecar: the sidecar present
-    and its per-key records well formed, every row at a declared key, one polarization, every InterceptFactor equal to
-    its key's c_k, and every dark record (t_flux and every OutgoingPower of its key exactly 0, OR-038) free of
-    contradiction. The checks of ``legacy_view`` and the native comparison, for readers that only need T."""
-    table = _v2_table(df, sidecar, None, None, where)
+def _checked_v3(df: pd.DataFrame, sidecar: dict | None, where: str) -> _V3Table:
+    """Every check of one 3.0 table against its sidecar, in order: a 2.x sidecar or header refused naming the
+    converter, every value finite (CDX-030), ``_v3_table``, then OR-038's dark rule. ``ComparisonInputError``."""
+    _refuse_interim(sidecar, "beside the table")
+    _refuse_interim_header(list(df.columns), where)
+    problems = _non_finite(where, df)
+    if problems:
+        raise ComparisonInputError("; ".join(problems))
+    table = _v3_table(df, sidecar, None, None, where)
     problems = _dark_contradictions(df, table.records, table.index, table.ephi, where)
     if problems:
         raise ComparisonInputError("; ".join(problems))
+    return table
 
 
-def legacy_view(waveguide: pd.DataFrame, sidecar: dict, ephi: int) -> pd.DataFrame:
-    """The schema-1.0 table a 2.0 waveguide table was made from, for mixed-version comparisons only (HF-052).
+def check_v3_waveguide(df: pd.DataFrame, sidecar: dict | None, where: str = "the 3.0 waveguide table") -> None:
+    """Raise ``ComparisonInputError`` unless a 3.0 waveguide table is consistent with its sidecar: the 3.0 column list,
+    every value finite, the sidecar present and its records well formed (``dataset_v2.records``), every row at a
+    declared key and every key with rows, one polarization, IngoingPower positive, every lit record's OutgoingPower
+    constant within its key and equal to t * IngoingPower, and every dark record's OutgoingPower exactly 0 (OR-038,
+    OR-062). A 2.x sidecar or the 16-column 2.0 header is refused naming the converter."""
+    _checked_v3(df, sidecar, where)
 
-    OutgoingPower becomes the key's ``transmittance.per_key[].polarizations[ephi].outgoing_power_abs_re_s_w`` (the
-    |Re S| numerator of 1.0), IngoingPower stays A I, the six exit-field values (by position) are divided by the
-    key's W (``exit_field.scale`` w0 / w1; 1 on a dark record), the 1.0 labels go back over the unchanged positions
-    and InterceptFactor is dropped. Raises ``ComparisonInputError`` before building anything on a table that is not
-    the 2.0 column list, holds a non-finite value or another polarization, does not match the sidecar's keys, or
-    holds a dark record whose t_flux or OutgoingPower is not exactly zero (OR-038).
-    """
-    if isinstance(ephi, bool) or ephi not in (0, 1):
-        raise ComparisonInputError(f"ephi must be 0 or 1, got {ephi!r}")
-    if list(waveguide.columns) != list(WAVEGUIDE_COLUMNS_V2):
-        raise ComparisonInputError(f"a legacy view needs the 2.0 columns {WAVEGUIDE_COLUMNS_V2}, got "
-                                   f"{list(waveguide.columns)}")
-    where = "the 2.0 waveguide table"
-    problems = _non_finite(where, waveguide)
-    if problems:
-        raise ComparisonInputError("; ".join(problems))
-    table = _v2_table(waveguide, sidecar, None, None, where)
-    if table.ephi != ephi:
-        raise ComparisonInputError(f"{where} holds Ephi={table.ephi}, not {ephi}")
-    problems = _dark_contradictions(waveguide, table.records, table.index, ephi, where)
-    if problems:
-        raise ComparisonInputError("; ".join(problems))
-    w = np.asarray(table.records.scale[ephi], dtype=float)[table.index]
-    view = waveguide.iloc[:, :len(WAVEGUIDE_COLUMNS)].copy()
+
+def _relabelled(waveguide: pd.DataFrame) -> pd.DataFrame:
+    view = waveguide.copy()
     view.columns = list(WAVEGUIDE_COLUMNS)
-    view["OutgoingPower"] = np.asarray(table.records.abs_re_s[ephi], dtype=float)[table.index]
-    fields = waveguide.iloc[:, EXIT_FIELD_SLOTS].to_numpy(dtype=float) / w[:, None]
-    for j, position in enumerate(range(EXIT_FIELD_SLOTS.start, EXIT_FIELD_SLOTS.stop)):
-        view[view.columns[position]] = fields[:, j]
     return view
 
 
-# --- Per-table checks -------------------------------------------------------------------------------------------------
+def raw_view(waveguide: pd.DataFrame, sidecar: dict, ephi: int) -> pd.DataFrame:
+    """A checked 3.0 waveguide table under the 1.0 labels, for mixed-version comparisons (OR-062): every position and
+    value unchanged, no factor, the six exit-field values in the stored order (HF-038), and so the 1.0 view a 1.0
+    reader takes of any table. Raises ``ComparisonInputError``, before building anything, unless the table passes
+    ``check_v3_waveguide`` and holds polarization ``ephi``.
+    """
+    return _raw_view(waveguide, sidecar, ephi, "the 3.0 waveguide table")[0]
+
+
+def _raw_view(waveguide: pd.DataFrame, sidecar: dict | None, ephi: int, where: str) -> tuple[pd.DataFrame, _V3Table]:
+    """``raw_view`` with the checked table's records, its diagnostics prefixed by ``where``."""
+    if isinstance(ephi, bool) or ephi not in (0, 1):
+        raise ComparisonInputError(f"ephi must be 0 or 1, got {ephi!r}")
+    table = _checked_v3(waveguide, sidecar, where)
+    if table.ephi != ephi:
+        raise ComparisonInputError(f"{where} holds Ephi={table.ephi}, not {ephi}")
+    return _relabelled(waveguide), table
+
 
 def _keys(df: pd.DataFrame) -> set[tuple[float, float]]:
     return {(float(a), float(b)) for a, b in df[KEY_COLUMNS].drop_duplicates().itertuples(index=False, name=None)}
@@ -522,27 +540,37 @@ def _check_ingoing(cand: pd.DataFrame, ref: pd.DataFrame, tol: Tolerances) -> Ch
                  f"{c:.9e} vs {r:.9e} (rel {rel:.2e})", {"candidate": c, "reference": r, "rel": rel})
 
 
-def _transmission(df: pd.DataFrame, intercept: bool = False) -> dict[tuple[float, float], float]:
-    """T per key from the key's first row: OutgoingPower / IngoingPower (1.0), or with ``intercept`` OutgoingPower /
-    (IngoingPower * InterceptFactor) (2.0, OR-034)."""
+def _transmission(df: pd.DataFrame) -> dict[tuple[float, float], float]:
+    """T per key from the key's first row: OutgoingPower / IngoingPower, on both schemas (OR-062)."""
     first = df.drop_duplicates(KEY_COLUMNS)
-    if intercept:
-        cols = KEY_COLUMNS + ["OutgoingPower", "IngoingPower", INTERCEPT_FACTOR]
-        return {(float(a), float(b)): float(o) / (float(i) * float(c))
-                for a, b, o, i, c in first[cols].itertuples(index=False, name=None)}
     return {(float(a), float(b)): float(o) / float(i)
             for a, b, o, i in first[KEY_COLUMNS + ["OutgoingPower", "IngoingPower"]].itertuples(index=False, name=None)}
 
 
-def _check_transmission(cand: pd.DataFrame, ref: pd.DataFrame, tol: Tolerances, intercept: bool = False) -> Check:
-    tc, tr = _transmission(cand, intercept), _transmission(ref, intercept)
-    rows, failures, noise = [], [], []
+def _flagged(dark: Mapping[str, list[tuple[float, float]]], label: str, key: tuple[float, float]) -> bool:
+    return dataset_v2.key_position(dark.get(label, []), *key) is not None
+
+
+def _check_transmission(cand: pd.DataFrame, ref: pd.DataFrame, tol: Tolerances,
+                        dark: Mapping[str, list[tuple[float, float]]] | None = None) -> Check:
+    """T per key within ``t_atol`` or ``t_rtol``, both below ``t_noise_floor`` being noise. ``dark``, given only for a
+    mixed comparison, holds the 3.0 side's dark keys (OutgoingPower exactly 0 by its flag): there the 1.0 side's T at
+    or above ``t_noise_floor`` fails whatever the tolerances, since the 3.0 side says nothing is transmitted."""
+    dark = dark or {}
+    tc, tr = _transmission(cand), _transmission(ref)
+    rows, failures, noise, contradicted = [], [], [], []
     worst_rel, worst_key = 0.0, None
     for key in sorted(set(tc) & set(tr)):
         c, r = tc[key], tr[key]
         if c < tol.t_noise_floor and r < tol.t_noise_floor:
             noise.append(key)
             rows.append({"key": list(key), "candidate": c, "reference": r, "status": "noise"})
+            continue
+        flagged = [label for label in ("candidate", "reference") if _flagged(dark, label, key)]
+        if len(flagged) == 1:
+            rows.append({"key": list(key), "candidate": c, "reference": r, "dark": flagged[0], "status": "fail"})
+            failures.append(key)
+            contradicted.append(key)
             continue
         rel = abs(c - r) / abs(r) if r else float("inf")
         if rel > worst_rel:
@@ -556,36 +584,13 @@ def _check_transmission(cand: pd.DataFrame, ref: pd.DataFrame, tol: Tolerances, 
     detail = f"{n_pass} pass, {len(noise)} below noise floor, {len(failures)} fail"
     if failures:
         detail += f": {failures}"
+    if contradicted:
+        detail += (f"; dark on the 3.0 side (OutgoingPower exactly 0) where the 1.0 side's T is at or above the noise "
+                   f"floor {tol.t_noise_floor:g}: {contradicted}")
     if worst_key is not None:
         detail += f"; max rel diff {worst_rel:.3f} at {worst_key}"
     return Check("waveguide.transmission", not failures, "fail", detail,
                  {"rows": rows, "max_rel_diff": worst_rel, "max_rel_diff_key": list(worst_key) if worst_key else None})
-
-
-def _check_intercept_factor(cand: pd.DataFrame, ref: pd.DataFrame, tol: Tolerances) -> Check:
-    """2.0: InterceptFactor constant within every key on each side, and the candidate's equal to the reference's."""
-    failures = []
-    first = {}
-    for label, df in (("candidate", cand), ("reference", ref)):
-        values = df[INTERCEPT_FACTOR].to_numpy(dtype=float)
-        first[label] = {}
-        for key in sorted(_keys(df)):
-            v = values[((df[KEY_COLUMNS[0]] == key[0]) & (df[KEY_COLUMNS[1]] == key[1])).to_numpy()]
-            if np.any(v != v[0]):
-                failures.append(f"{label} {key_text(key)}: InterceptFactor varies within the key "
-                                f"({float(v.min())!r} to {float(v.max())!r})")
-            first[label][key] = float(v[0])
-    worst = 0.0
-    for key in sorted(set(first["candidate"]) & set(first["reference"])):
-        c, r = first["candidate"][key], first["reference"][key]
-        rel = abs(c - r) / abs(r)
-        worst = max(worst, rel)
-        if not rel <= tol.intercept_rel:
-            failures.append(f"{key_text(key)}: candidate {c!r} against reference {r!r} (relative {rel:.3g})")
-    compared = len(set(first["candidate"]) & set(first["reference"]))
-    return _listing("waveguide.intercept_factor", failures,
-                    f"{compared} keys equal (max relative diff {worst:.2e}), each constant within its key",
-                    {"max_rel_diff": worst})
 
 
 def _magnitude(df: pd.DataFrame, pairs: list[tuple[str, str]]) -> np.ndarray:
@@ -596,7 +601,7 @@ def _magnitude(df: pd.DataFrame, pairs: list[tuple[str, str]]) -> np.ndarray:
 
 
 # |E| from (real, imaginary) column pairs. The 1.0 waveguide pairs are taken by label as before: |E| sums all six
-# values whatever their order. A 2.0 table's pairs are its columns at the stored positions (9, 10), (11, 12), (13, 14).
+# values whatever their order. A 3.0 table's pairs are its columns at the stored positions (9, 10), (11, 12), (13, 14).
 WAVEGUIDE_PAIRS_V1 = [("Ex_real", "Ex_imag"), ("Ey_real", "Ey_imag"), ("Ez_real", "Ez_imag")]
 FAR_FIELD_PAIRS = [("rEtheta_real", "rEtheta_imag"), ("rEphi_real", "rEphi_imag")]
 
@@ -644,23 +649,22 @@ def _check_points_and_fields(table: str, cand: pd.DataFrame, ref: pd.DataFrame, 
     return [points, fields]
 
 
-def _waveguide_values(cand: pd.DataFrame, ref: pd.DataFrame, tol: Tolerances, native_v2: bool) -> list[Check]:
-    """The waveguide checks after the gates: 1.0 (or legacy-view) tables as before; native 2.0 tables with T divided by
-    InterceptFactor, InterceptFactor compared and the fields taken by position."""
+def _waveguide_values(cand: pd.DataFrame, ref: pd.DataFrame, tol: Tolerances, native_v3: bool,
+                      dark: Mapping[str, list[tuple[float, float]]] | None = None) -> list[Check]:
+    """The waveguide checks after the gates: 1.0 (or raw-view) tables with the 1.0 labels; native 3.0 tables with the
+    fields taken by position. T is OutgoingPower / IngoingPower on both (OR-062)."""
     checks = [_check_constant("waveguide", "Freq", cand, ref), _check_constant("waveguide", "Ephi", cand, ref),
               _check_keys("waveguide", cand, ref), _check_ingoing(cand, ref, tol),
-              _check_transmission(cand, ref, tol, intercept=native_v2)]
-    if native_v2:
-        checks.append(_check_intercept_factor(cand, ref, tol))
-    pairs = _slot_pairs(cand) if native_v2 else WAVEGUIDE_PAIRS_V1
+              _check_transmission(cand, ref, tol, dark)]
+    pairs = _slot_pairs(cand) if native_v3 else WAVEGUIDE_PAIRS_V1
     return checks + _check_points_and_fields("waveguide", cand, ref, ["X", "Y", "Z"], pairs, tol.coord_m, tol)
 
 
 def _compare_waveguide(tables: dict[str, pd.DataFrame], resolved: dict[str, tuple], dirs: dict[str, Path],
                        tol: Tolerances, keys: list[tuple[float, float]] | None = None) -> list[Check]:
-    """Columns, the finite gate, for 2.0 sides the sidecar records and the dark rule, then the value checks: native
-    when both sides are 2.0, through the 2.0 side's legacy view when one is (mixed). Every gate reads the whole table;
-    ``keys`` limits only the value checks, after any legacy view."""
+    """Columns, the finite gate, for 3.0 sides the sidecar records, the power pair and the dark rule, then the value
+    checks: native when both sides are 3.0, through the 3.0 side's raw view when one is (mixed). Every gate reads the
+    whole table; ``keys`` limits only the value checks, and an empty selection fails after the gates."""
     versions = {label: resolved[label][0] for label in tables}
     expected = {label: _COLUMNS_BY_SCHEMA[v] for label, v in versions.items()}
     cand, ref = tables["candidate"], tables["reference"]
@@ -678,44 +682,44 @@ def _compare_waveguide(tables: dict[str, pd.DataFrame], resolved: dict[str, tupl
     checks.append(finite)
     if not finite.passed:
         return checks
-    v2_sides = [label for label in tables if versions[label] == SCHEMA_2]
+    v3_sides = [label for label in tables if versions[label] == SCHEMA_3]
+    v3: dict[str, _V3Table] = {}
+    if v3_sides:
+        problems = []
+        for label in v3_sides:
+            _, sidecar, path = resolved[label]
+            try:
+                v3[label] = _v3_table(tables[label], sidecar, path, dirs[label], f"{label} waveguide.csv")
+            except ComparisonInputError as exc:
+                problems.append(f"{label}: {exc}")
+        checks.append(_listing("dataset.sidecar", problems,
+                               "; ".join(f"{label}: {len(v3[label].records.keys)} keys, Ephi={v3[label].ephi}"
+                                         for label in v3_sides) if not problems else ""))
+        if problems:
+            return checks
+        dark = [p for label in v3_sides for p in _dark_contradictions(tables[label], v3[label].records,
+                                                                       v3[label].index, v3[label].ephi,
+                                                                       f"{label} waveguide.csv")]
+        n_dark = sum(sum(v3[label].records.dark[v3[label].ephi]) for label in v3_sides)
+        checks.append(_listing("waveguide.dark_records", dark,
+                               f"{n_dark} dark record(s), each with OutgoingPower exactly 0 (OR-038)"))
+        if dark:
+            return checks
     if keys is not None and not keys:
         return checks + [_no_shared_key("waveguide.keys")]
-    if not v2_sides:
-        return checks + _waveguide_values(_select(cand, keys), _select(ref, keys), tol, native_v2=False)
-    v2: dict[str, _V2Table] = {}
-    problems = []
-    for label in v2_sides:
-        _, sidecar, path = resolved[label]
-        try:
-            v2[label] = _v2_table(tables[label], sidecar, path, dirs[label], f"{label} waveguide.csv",
-                                  tol.intercept_rel)
-        except ComparisonInputError as exc:
-            problems.append(f"{label}: {exc}")
-    checks.append(_listing("dataset.sidecar", problems,
-                           "; ".join(f"{label}: {len(v2[label].records.keys)} keys, Ephi={v2[label].ephi}"
-                                     for label in v2_sides) if not problems else ""))
-    if problems:
-        return checks
-    dark = [p for label in v2_sides for p in _dark_contradictions(tables[label], v2[label].records, v2[label].index,
-                                                                   v2[label].ephi, f"{label} waveguide.csv")]
-    n_dark = sum(sum(v2[label].records.dark[v2[label].ephi]) for label in v2_sides)
-    checks.append(_listing("waveguide.dark_records", dark,
-                           f"{n_dark} dark record(s), each with t_flux and OutgoingPower exactly 0 (OR-038)"))
-    if dark:
-        return checks
-    if len(v2_sides) == 2:
-        return checks + _waveguide_values(_select(cand, keys), _select(ref, keys), tol, native_v2=True)
-    label = v2_sides[0]
+    if len(v3_sides) != 1:
+        return checks + _waveguide_values(_select(cand, keys), _select(ref, keys), tol, native_v3=bool(v3_sides))
+    label = v3_sides[0]
     view = dict(tables)
-    view[label] = legacy_view(tables[label], v2[label].sidecar, v2[label].ephi)
+    view[label] = _relabelled(tables[label])
+    flags = {label: _dark_keys(v3[label].records, v3[label].ephi)}
     return checks + _waveguide_values(_select(view["candidate"], keys), _select(view["reference"], keys), tol,
-                                      native_v2=False)
+                                      native_v3=False, dark=flags)
 
 
 def compare_datasets(candidate_dir: Path, reference_dir: Path, tol: Tolerances = Tolerances(),
                      keys: list[tuple[float, float]] | None = None) -> ComparisonResult:
-    """Compare one dataset directory with another; either may be schema 1.0 or 2.0 (see the module docstring).
+    """Compare one dataset directory with another; either may be schema 1.0 or 3.0 (see the module docstring).
 
     Without ``keys`` both must hold the same incidence keys. ``keys``, the shared selection of a paired comparison
     (``pair_keys``), limits the value checks to those keys after every gate has read the whole tables; an empty
@@ -816,8 +820,10 @@ def _state(t: list[float], tol: Tolerances) -> str:
             else "lit" if min(t) > tol.pair_lit_ratio * max(t) else "between")
 
 
-def _pair_stats(tables, tol: Tolerances):
-    """Per key of one 1.0 (Ephi=0, Ephi=1) pair: T0, T1, exit and far-field Re rho, and whether the key is dark.
+def _pair_stats(tables, tol: Tolerances, flags: list[_V3Table] | None = None):
+    """Per key of one 1.0 (Ephi=0, Ephi=1) pair, or a 3.0 pair's raw views: T0, T1, exit and far-field Re rho, and
+    whether the key is dark. With ``flags`` (a 3.0 side's checked tables, in a mixed comparison) a key either
+    polarization's record flags dark is dark, and ``dark`` holds the two flags.
 
     Rows pair by order within a key, as BBRsim pairs them; a pairing BBRsim would refuse is a problem."""
     paired, problems = _paired_keys(tables, tol)
@@ -831,24 +837,30 @@ def _pair_stats(tables, tol: Tolerances):
             "rho_exit": _overlap(a[EXIT_VALUES].to_numpy(float), b[EXIT_VALUES].to_numpy(float)),
             "rho_far": _overlap(fa[FAR_VALUES].to_numpy(float), fb[FAR_VALUES].to_numpy(float), sin_t),
         }
+        if flags is not None:
+            dark = tuple(_record_dark(table, key) for table in flags)
+            stats[key]["dark"] = dark
+            if any(dark):
+                stats[key]["state"] = "dark"
     return stats, problems
 
 
-def _pair_stats_v2(tables, v2: list[_V2Table], lattice: tuple[str, ExitGrid | None], tol: Tolerances):
-    """Per key of one native 2.0 pair (HF-042, OR-034): T_p = OutgoingPower / (IngoingPower *
-    InterceptFactor); exit Re rho on E_t = (Ex, Ey), read by position, with the dimensionless quadrature weights of the
-    declared lattice (trapezoid by each point's node for a rectangle, 1 for a disc); dark masking: a key where either
-    basis is dark has rho 0 for the exit and the far field, its stored fields unread, and is not judged for rho."""
+def _record_dark(table: _V3Table, key: tuple[float, float]) -> bool:
+    k = dataset_v2.key_position(table.records.keys, *key)
+    return bool(k is not None and table.records.dark[table.ephi][k])
+
+
+def _pair_stats_v3(tables, v3: list[_V3Table], lattice: tuple[str, ExitGrid | None], tol: Tolerances):
+    """Per key of one native 3.0 pair (HF-042, OR-062): T_p = OutgoingPower / IngoingPower; exit Re rho on E_t = (Ex,
+    Ey), read by position, with the dimensionless quadrature weights of the declared lattice (trapezoid by each
+    point's node for a rectangle, 1 for a disc); dark masking: a key where either basis is dark has rho 0 for the exit
+    and the far field, its stored fields unread, and is not judged for rho."""
     paired, problems = _paired_keys(tables, tol)
     shape, grid = lattice
     stats = {}
     for key, (a, b, fa, fb) in paired.items():
-        t = [float(df["OutgoingPower"].iloc[0])
-             / (float(df["IngoingPower"].iloc[0]) * float(df[INTERCEPT_FACTOR].iloc[0])) for df in (a, b)]
-        dark = []
-        for table in v2:
-            k = dataset_v2.key_position(table.records.keys, *key)
-            dark.append(bool(k is not None and table.records.dark[table.ephi][k]))
+        t = [float(df["OutgoingPower"].iloc[0]) / float(df["IngoingPower"].iloc[0]) for df in (a, b)]
+        dark = [_record_dark(table, key) for table in v3]
         masked = any(dark)
         try:
             weights = (dataset_v2.node_weights(a["Y"].to_numpy(float), a["Z"].to_numpy(float), grid)
@@ -908,6 +920,9 @@ def _check_rho(name: str, field: str, cs: dict, rs: dict, tol: Tolerances) -> Ch
 
 
 def _check_mixed(cs: dict, rs: dict, tol: Tolerances) -> Check:
+    """The equal-plus and equal-minus transmissions per key. In a mixed comparison a 3.0 side's dark record (its
+    ``dark`` flags; OutgoingPower exactly 0) against a 1.0 T at or above ``t_noise_floor`` fails, whatever the
+    tolerances (OR-062)."""
     rows, failures = [], []
     for key in sorted(set(cs) & set(rs)):
         pred = {}
@@ -922,6 +937,14 @@ def _check_mixed(cs: dict, rs: dict, tol: Tolerances) -> Check:
             rows.append({"key": list(key), "state": sign, "candidate": c, "reference": r, "status": "pass" if ok else "fail"})
             if not ok:
                 failures.append((key, sign))
+        for flagged, other in ((cs[key], rs[key]), (rs[key], cs[key])):
+            if "dark" not in flagged or "dark" in other:
+                continue
+            for e in (0, 1):
+                if flagged["dark"][e] and other[f"T{e}"] >= tol.t_noise_floor:
+                    rows.append({"key": list(key), "state": f"Ephi={e} dark", "candidate": cs[key][f"T{e}"],
+                                 "reference": rs[key][f"T{e}"], "status": "fail"})
+                    failures.append((key, f"Ephi={e} dark"))
     detail = f"{len(rows) - len(failures)} pass, {len(failures)} fail"
     if failures:
         detail += f": {failures}"
@@ -977,12 +1000,14 @@ def compare_polarization_pair(candidate: tuple[Path, Path], reference: tuple[Pat
     compare those. T is the producer's OutgoingPower / IngoingPower, not BBRsim's load-time value divided by the key's
     top eigenvalue above 1.
 
-    Both directories of a side share one schema. Two 2.0 sides are compared natively (HF-042): T is OutgoingPower /
-    (IngoingPower * InterceptFactor), uncapped; exit rho is taken on E_t with the quadrature weights of the sidecar's
-    declared lattice; a key with a dark basis on either polarization has rho 0 (dark masking) and is not judged for
-    rho. A 2.0 side against a 1.0 side is compared through the 2.0 side's legacy views, and the result is marked
-    ``mixed_schema``. Before anything is compared every numeric value must be finite (CDX-030), and every dark record
-    of a 2.0 side must carry t_flux and OutgoingPower exactly 0 (OR-038).
+    Both directories of a side share one schema. Two 3.0 sides are compared natively (HF-042, OR-062): T is
+    OutgoingPower / IngoingPower; exit rho is taken on E_t with the quadrature weights of the sidecar's declared
+    lattice; a key with a dark basis on either polarization has rho 0 (dark masking) and is not judged for rho. A 3.0
+    side against a 1.0 side is compared through the 3.0 side's raw views (the 1.0 labels, every value in place), the
+    3.0 side's dark records count as dark, and one against a 1.0 T at or above ``t_noise_floor`` fails the mixed
+    transmission; the result is marked ``mixed_schema``. Before anything is compared every numeric value must be finite
+    (CDX-030), and every 3.0 table must agree with its sidecar's records: the power pair of every lit record and
+    OutgoingPower exactly 0 on every dark one (OR-038).
 
     Integrated quantities cannot see a relative sign at a key whose overlap integrates to zero, where it still swaps
     BBRsim's equal-plus and equal-minus draws (CDX-026). So two more rows compare the common-normalized densities g0, g1
@@ -1028,45 +1053,45 @@ def compare_polarization_pair(candidate: tuple[Path, Path], reference: tuple[Pat
     if not finite.passed:
         return result()
 
-    # 2.0 sides: the sidecar's records and lattice, then the dark rule, before any legacy view or masking (OR-038).
-    v2_sides = [label for label in sides if versions[label] == SCHEMA_2]
-    v2: dict[str, list[_V2Table]] = {}
+    # 3.0 sides: the sidecar's records, the power pair and the lattice, then the dark rule, before any relabelled view
+    # or masking (OR-038, OR-062).
+    v3_sides = [label for label in sides if versions[label] == SCHEMA_3]
+    v3: dict[str, list[_V3Table]] = {}
     lattice: dict[str, tuple[str, ExitGrid | None]] = {}
     problems = []
-    for label in v2_sides:
+    for label in v3_sides:
         (_, sidecar0, path0), (_, sidecar1, path1) = resolved[label]
         try:
-            if sidecar0 is not None and sidecar0 != sidecar1:
+            if sidecar0 != sidecar1:
                 raise ComparisonInputError(f"the two directories' sidecars differ ({path0}, {path1}): not one dataset")
-            v2[label] = [_v2_table(tables[label][i][0], sidecar0, path0, sides[label][i],
-                                   f"{label} directory {i + 1} waveguide.csv", tol.intercept_rel) for i in (0, 1)]
-            lattice[label] = _v2_lattice(sidecar0, f"the sidecar {path0}")
+            v3[label] = [_v3_table(tables[label][i][0], sidecar0, path0, sides[label][i],
+                                   f"{label} directory {i + 1} waveguide.csv") for i in (0, 1)]
+            lattice[label] = _declared_lattice(sidecar0, f"the sidecar {path0}")
         except ComparisonInputError as exc:
             problems.append(f"{label}: {exc}")
-    if v2_sides:
+    if v3_sides:
         checks.append(_listing("pair.sidecar", problems, "; ".join(
-            f"{label}: {len(v2[label][0].records.keys)} keys, {lattice[label][0]} lattice" for label in v2_sides)
+            f"{label}: {len(v3[label][0].records.keys)} keys, {lattice[label][0]} lattice" for label in v3_sides)
             if not problems else ""))
         if problems:
             return result()
-        dark = [p for label in v2_sides for i, table in enumerate(v2[label])
+        dark = [p for label in v3_sides for i, table in enumerate(v3[label])
                 for p in _dark_contradictions(tables[label][i][0], table.records, table.index, table.ephi,
                                               f"{label} directory {i + 1} waveguide.csv")]
         checks.append(_listing("pair.dark_records", dark,
-                               "every dark record carries t_flux and OutgoingPower exactly 0 (OR-038)"))
+                               "every dark record carries OutgoingPower exactly 0 (OR-038)"))
         if dark:
             return result()
 
     if mixed:
-        label = v2_sides[0]
-        tables[label] = [(legacy_view(wg, v2[label][i].sidecar, v2[label][i].ephi), ff)
-                         for i, (wg, ff) in enumerate(tables[label])]
+        label = v3_sides[0]
+        tables[label] = [(_relabelled(wg), ff) for wg, ff in tables[label]]
     cand, ref = tables["candidate"], tables["reference"]
     checks.append(_check_pair_ephi(cand, ref))
-    if v2_sides and not mixed:
-        (cs, cp), (rs, rp) = (_pair_stats_v2(tables[label], v2[label], lattice[label], tol) for label in sides)
+    if v3_sides and not mixed:
+        (cs, cp), (rs, rp) = (_pair_stats_v3(tables[label], v3[label], lattice[label], tol) for label in sides)
     else:
-        (cs, cp), (rs, rp) = _pair_stats(cand, tol), _pair_stats(ref, tol)
+        (cs, cp), (rs, rp) = (_pair_stats(tables[label], tol, v3.get(label)) for label in sides)
     problems = [f"candidate {p}" for p in cp] + [f"reference {p}" for p in rp]
     selection = pair_keys(sides["candidate"], sides["reference"])
     ok_detail = "both pairs pair by row at every key"
