@@ -95,7 +95,7 @@ def main(argv=None):
             # Add a outgoing power fraction column
             waveguide_df["OutgoingPowerFraction"] = (
                 waveguide_df["OutgoingPower"] / waveguide_df["IngoingPower"]
-            ).clip(upper=1.0)
+            )
 
             if os.path.exists(far_field_path):
                 far_field_df = pd.read_csv(far_field_path)
