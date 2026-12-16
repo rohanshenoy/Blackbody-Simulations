@@ -86,7 +86,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from bbsim import acceptance_gate, dataset_v2, field_pairing, schema
+from bbsim import acceptance_gate, dataset_v2, field_pairing
 from bbsim.acceptance_rows import RowVerdicts, guard
 from bbsim.acceptance_rows import Refused as _Refused
 from bbsim.acceptance_rows import at_key as _where
@@ -94,7 +94,8 @@ from bbsim.acceptance_rows import get as _get
 from bbsim.acceptance_rows import number as _number
 from bbsim.acceptance_rows import read_json as _read_json
 from bbsim.acceptance_rows import row as _row
-from bbsim.compare import POWER_REL, Check
+from bbsim.compare import POWER_REL, Check, ComparisonInputError, key_power_problems
+from bbsim.compare import _refuse_interim_header      # the one refusal of 2.0's 16 labels (OR-062)
 from bbsim.dataset_v2 import CONVERT_COMMAND, key_text
 from bbsim.manifest import write_json
 from bbsim.naming import dataset_dir_name
@@ -110,9 +111,7 @@ GRID_THETA_DEG = (90.0, 105.0, 120.0, 135.0, 150.0, 165.0, 180.0)        # OR-03
 KEY_DEG = dataset_v2.KEY_TOL_DEG
 NEW_MAJOR, REFERENCE_MAJOR = "3", "1"
 INTERIM_MAJOR = "2"        # read by no checker: converted to 3.0 first (OR-062)
-# The new job's 3.0 header, and the 2.0 one refused naming the converter.
-NEW_COLUMNS = list(dataset_v2.WAVEGUIDE_COLUMNS_V3)
-INTERIM_COLUMNS = list(schema.WAVEGUIDE_COLUMNS_V2)
+NEW_COLUMNS = list(dataset_v2.WAVEGUIDE_COLUMNS_V3)      # the new job's header; 2.0's is refused naming the converter
 # The waveguide table's first six columns, the same labels and positions in schema 1.0 and 3.0.
 LEADING_COLUMNS = ["Freq", "Ephi", "IWavePhi", "IWaveTheta", "OutgoingPower", "IngoingPower"]
 FREQ, EPHI, PHI, THETA, OUTGOING, INGOING = 0, 1, 2, 3, 4, 5
@@ -423,10 +422,10 @@ class _Acceptance:
         captured copy of the file's bytes."""
         header = list(pd.read_csv(f, nrows=0).columns)
         if expected is not None and header != list(expected):
-            if header == INTERIM_COLUMNS:
-                raise _Refused(f"{at} ({path}) carries the 16 columns of 2.0, ending in {INTERIM_COLUMNS[-1]}: the "
-                               f"interim 2.x format is read by no checker; convert the dataset to 3.0 first with "
-                               f"{CONVERT_COMMAND}")
+            try:
+                _refuse_interim_header(header, f"{at} ({path})")
+            except ComparisonInputError as exc:
+                raise _Refused(str(exc)) from exc
             raise _Refused(f"{at} ({path}) carries {header}, not the 3.0 columns {list(expected)}")
         if header[:len(LEADING_COLUMNS)] != LEADING_COLUMNS:
             raise _Refused(f"{at} ({path}) begins {header[:len(LEADING_COLUMNS)]}, not {LEADING_COLUMNS}")
@@ -561,59 +560,18 @@ class _Acceptance:
             raise _Refused(str(exc)) from exc
 
     def _new_powers(self, records: dataset_v2.Records) -> dict[tuple[int, int], str]:
-        """Per (record position, Ephi), why the new table's OutgoingPower at that key is not its record's (OR-038,
-        OR-062): on a dark key any row not exactly 0; on a lit key a row whose OutgoingPower is not finite, whose
-        IngoingPower is not finite and positive, whose OutgoingPower differs from the key's first row, or that is not
-        the record's t x IngoingPower to ``POWER_REL``. Keys without rows and unusable tables are left to the rows
-        that check them (tables, tables.keys)."""
+        """Per (record position, Ephi), why the new table's power pair at that key contradicts its record, by
+        ``bbsim.compare.key_power_problems``, the one rule (OR-038, OR-062): IngoingPower finite and positive,
+        OutgoingPower exactly 0 on a dark key, and on a lit key finite, positive, the same on every row and the
+        record's t x IngoingPower to ``POWER_REL``. Keys without rows and unusable tables are left to the rows that
+        check them (tables, tables.keys)."""
         found: dict[tuple[int, int], str] = {}
         for ephi in (0, 1):
             table = self.new.tables.get(ephi)
             if table is None:
                 continue
             index = dataset_v2.key_index(table["phi"], table["theta"], records.keys)
-            for k, key in enumerate(records.keys):
-                rows = np.flatnonzero(index == k)
-                if not rows.size:
-                    continue
-                at = f"the new Ephi={ephi} table at {key_text(key)}"
-                out, inn = table["out"][rows], table["in"][rows]
-                if records.dark[ephi][k]:
-                    nonzero = np.flatnonzero(~(out == 0.0))
-                    if nonzero.size:
-                        j = int(nonzero[0])
-                        found[(k, ephi)] = (f"{at}: the record is dark but OutgoingPower is {float(out[j])!r} W on "
-                                            f"data row {int(rows[j])} ({nonzero.size} of the key's {rows.size} rows), "
-                                            "not exactly 0")
-                    continue
-                t = records.t[ephi][k]
-                bad = np.flatnonzero(~np.isfinite(out))
-                if bad.size:
-                    j = int(bad[0])
-                    found[(k, ephi)] = (f"{at}: OutgoingPower {float(out[j])!r} W on data row {int(rows[j])} is not "
-                                        "finite")
-                    continue
-                bad = np.flatnonzero(~(np.isfinite(inn) & (inn > 0.0)))
-                if bad.size:
-                    j = int(bad[0])
-                    found[(k, ephi)] = (f"{at}: IngoingPower {float(inn[j])!r} W on data row {int(rows[j])} is not a "
-                                        "finite positive number")
-                    continue
-                varies = np.flatnonzero(out != out[0])
-                if varies.size:
-                    j = int(varies[0])
-                    found[(k, ephi)] = (f"{at}: OutgoingPower varies within the key, {float(out[0])!r} W on data row "
-                                        f"{int(rows[0])} and {float(out[j])!r} W on data row {int(rows[j])}")
-                    continue
-                expected = t * inn
-                rel = np.abs(out - expected) / expected
-                off = np.flatnonzero(~(rel <= POWER_REL))
-                if off.size:
-                    j = int(off[0])
-                    found[(k, ephi)] = (f"{at}: OutgoingPower {float(out[j])!r} W on data row {int(rows[j])} is not "
-                                        f"the sidecar's t * IngoingPower = {t!r} * {float(inn[j])!r} = "
-                                        f"{float(expected[j])!r} W (relative difference {float(rel[j]):.3g}, limit "
-                                        f"{POWER_REL:g})")
+            found.update(key_power_problems(table["out"], table["in"], records, index, ephi, "the new waveguide.csv"))
         return found
 
     def _t_ref(self, ephi: int, key: tuple[float, float]) -> float:
@@ -647,10 +605,7 @@ class _Acceptance:
         if not rows.size:
             raise _Refused(f"the new Ephi={ephi} table has no rows at {key_text(key)}")
         table = self.new.tables[ephi]
-        inn = float(table["in"][rows[0]])
-        if not (math.isfinite(inn) and inn > 0.0):         # a dark key's IngoingPower is not checked above
-            raise _Refused(f"the new IngoingPower {inn!r} W is not a finite positive number")
-        return float(table["out"][rows[0]]) / inn
+        return float(table["out"][rows[0]]) / float(table["in"][rows[0]])
 
     def _transmittance(self) -> Check:
         records = self._new_records()

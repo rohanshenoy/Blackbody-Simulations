@@ -339,64 +339,94 @@ def _dark_keys(records: dataset_v2.Records, ephi: int) -> list[tuple[float, floa
     return [key for k, key in enumerate(records.keys) if records.dark[ephi][k]]
 
 
-def _dark_contradictions(df: pd.DataFrame, records: dataset_v2.Records, index: np.ndarray, ephi: int,
-                         where: str) -> list[str]:
-    """OR-038: a dark record (t exactly 0, which ``dataset_v2.records`` enforces) needs OutgoingPower exactly 0 on
-    every row of its key. One message per contradiction, naming key, polarization and value; nothing is repaired."""
-    power = df.iloc[:, _OUTGOING].to_numpy(dtype=float)
-    problems = []
+def key_power_problems(outgoing: np.ndarray, incoming: np.ndarray, records: dataset_v2.Records, index: np.ndarray,
+                       ephi: int, where: str) -> dict[tuple[int, int], str]:
+    """The one rule for a 3.0 table's power pair (OR-038, OR-062), per record key: ``(k, ephi)`` -> why the rows of
+    ``records.keys[k]`` (``index == k``) contradict it, in key order, at most one message per key, nothing repaired.
+
+    On every row of the key IngoingPower is finite and positive. A dark record (t exactly 0, which
+    ``dataset_v2.records`` enforces) needs OutgoingPower exactly 0 on every row. A lit record needs OutgoingPower
+    finite and positive, the same on every row of the key and equal to the sidecar's t * IngoingPower to
+    ``POWER_REL``. Each message names ``where``, the polarization, the key, the data row and the values. A key with no
+    rows is not judged here (``dataset_v2.row_keys`` refuses it)."""
+    outgoing = np.asarray(outgoing, dtype=float)
+    incoming = np.asarray(incoming, dtype=float)
+    problems: dict[tuple[int, int], str] = {}
     for k, key in enumerate(records.keys):
-        if not records.dark[ephi][k]:
-            continue
         rows = np.flatnonzero(index == k)
-        nonzero = np.flatnonzero(power[rows] != 0.0)
-        if nonzero.size:
-            j = int(nonzero[0])
-            problems.append(f"{where} Ephi={ephi} at {key_text(key)}: dark{ephi} is true but OutgoingPower is "
-                            f"{float(power[rows[j]])!r} on data row {int(rows[j])} (row {j + 1} of the key's "
-                            f"{rows.size}; {nonzero.size} nonzero), not exactly 0")
+        if not rows.size:
+            continue
+        at = f"{where} Ephi={ephi} at {key_text(key)}"
+        out, inn = outgoing[rows], incoming[rows]
+        bad = np.flatnonzero(~(np.isfinite(inn) & (inn > 0.0)))
+        if bad.size:
+            j = int(bad[0])
+            problems[(k, ephi)] = (f"{at}: IngoingPower {float(inn[j])!r} on data row {int(rows[j])} must be finite "
+                                   f"and positive ({bad.size} row(s))")
+            continue
+        if records.dark[ephi][k]:
+            nonzero = np.flatnonzero(out != 0.0)
+            if nonzero.size:
+                j = int(nonzero[0])
+                problems[(k, ephi)] = (f"{at}: dark{ephi} is true but OutgoingPower is {float(out[j])!r} on data row "
+                                       f"{int(rows[j])} (row {j + 1} of the key's {rows.size}; {nonzero.size} "
+                                       "nonzero), not exactly 0")
+            continue
+        bad = np.flatnonzero(~(np.isfinite(out) & (out > 0.0)))
+        if bad.size:
+            j = int(bad[0])
+            problems[(k, ephi)] = (f"{at}: the record is lit but OutgoingPower is {float(out[j])!r} on data row "
+                                   f"{int(rows[j])}: it must be finite and positive")
+            continue
+        varies = np.flatnonzero(out != out[0])
+        if varies.size:
+            j = int(varies[0])
+            problems[(k, ephi)] = (f"{at}: OutgoingPower varies within the key, {float(out[0])!r} on data row "
+                                   f"{int(rows[0])} and {float(out[j])!r} on data row {int(rows[j])} "
+                                   f"({varies.size} row(s) differ)")
+            continue
+        t = records.t[ephi][k]
+        expected = t * inn
+        rel = np.abs(out - expected) / expected
+        off = np.flatnonzero(~(rel <= POWER_REL))
+        if off.size:
+            j = int(off[0])
+            problems[(k, ephi)] = (f"{at}: OutgoingPower {float(out[j])!r} on data row {int(rows[j])} is not the "
+                                   f"sidecar's t * IngoingPower = {t!r} * {float(inn[j])!r} = "
+                                   f"{float(expected[j])!r} (relative difference {float(rel[j]):.3g}, limit "
+                                   f"{POWER_REL:g})")
     return problems
 
 
+def _table_power_problems(df: pd.DataFrame, records: dataset_v2.Records, index: np.ndarray, ephi: int,
+                          where: str) -> dict[tuple[int, int], str]:
+    return key_power_problems(df.iloc[:, _OUTGOING].to_numpy(dtype=float), df.iloc[:, _INGOING].to_numpy(dtype=float),
+                              records, index, ephi, where)
+
+
+def _dark_contradictions(df: pd.DataFrame, records: dataset_v2.Records, index: np.ndarray, ephi: int,
+                         where: str) -> list[str]:
+    """OR-038: ``key_power_problems``' messages at dark records (a dark record needs OutgoingPower exactly 0 on every
+    row of its key), one per contradiction; nothing is repaired."""
+    return [problem for (k, _), problem in _table_power_problems(df, records, index, ephi, where).items()
+            if records.dark[ephi][k]]
+
+
 def _lit_powers(df: pd.DataFrame, records: dataset_v2.Records, index: np.ndarray, ephi: int, where: str) -> None:
-    """IngoingPower finite and positive on every row; per lit record, OutgoingPower finite, positive, constant within
-    its key and equal to the sidecar's t * IngoingPower to ``POWER_REL`` (OR-062). ``ComparisonInputError`` on the
-    first contradiction, naming key, polarization, row and values."""
+    """IngoingPower finite and positive on every row; then ``key_power_problems``' first problem at a lit record
+    (OutgoingPower finite, positive, constant within its key and equal to the sidecar's t * IngoingPower to
+    ``POWER_REL``, OR-062). ``ComparisonInputError`` on the first contradiction, naming key, polarization, row and
+    values."""
     incoming = df.iloc[:, _INGOING].to_numpy(dtype=float)
-    outgoing = df.iloc[:, _OUTGOING].to_numpy(dtype=float)
     bad = np.flatnonzero(~(np.isfinite(incoming) & (incoming > 0.0)))
     if bad.size:
         i = int(bad[0])
         raise ComparisonInputError(f"{where} Ephi={ephi} at {key_text(records.keys[index[i]])}: IngoingPower "
                                    f"{float(incoming[i])!r} on data row {i} must be finite and positive "
                                    f"({bad.size} row(s))")
-    for k, key in enumerate(records.keys):
-        if records.dark[ephi][k]:
-            continue
-        at = f"{where} Ephi={ephi} at {key_text(key)}"
-        rows = np.flatnonzero(index == k)
-        out = outgoing[rows]
-        bad = np.flatnonzero(~(np.isfinite(out) & (out > 0.0)))
-        if bad.size:
-            j = int(bad[0])
-            raise ComparisonInputError(f"{at}: the record is lit but OutgoingPower is {float(out[j])!r} on data row "
-                                       f"{int(rows[j])}: it must be finite and positive")
-        varies = np.flatnonzero(out != out[0])
-        if varies.size:
-            j = int(varies[0])
-            raise ComparisonInputError(f"{at}: OutgoingPower varies within the key, {float(out[0])!r} on data row "
-                                       f"{int(rows[0])} and {float(out[j])!r} on data row {int(rows[j])} "
-                                       f"({varies.size} row(s) differ)")
-        t = records.t[ephi][k]
-        expected = t * incoming[rows]
-        rel = np.abs(out - expected) / expected
-        off = np.flatnonzero(~(rel <= POWER_REL))
-        if off.size:
-            j = int(off[0])
-            raise ComparisonInputError(f"{at}: OutgoingPower {float(out[j])!r} on data row {int(rows[j])} is not the "
-                                       f"sidecar's t * IngoingPower = {t!r} * {float(incoming[rows[j]])!r} = "
-                                       f"{float(expected[j])!r} (relative difference {float(rel[j]):.3g}, limit "
-                                       f"{POWER_REL:g})")
+    for (k, _), problem in _table_power_problems(df, records, index, ephi, where).items():
+        if not records.dark[ephi][k]:
+            raise ComparisonInputError(problem)
 
 
 def _declared_lattice(sidecar: Mapping, where: str) -> tuple[str, ExitGrid]:
