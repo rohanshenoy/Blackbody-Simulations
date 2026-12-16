@@ -225,6 +225,21 @@ SCHEMA_2_REFUSAL = ("output.schema = 2 is the interim format and is no longer wr
                     "2.0 dataset with python -m bbsim.convert_dataset")
 
 
+def _means_schema_2(value: object) -> bool:
+    """True for every spelling of the schema 2: the integer 2, the float 2.0, a string such as "2" or "2.0" whose
+    number is 2. A boolean is never a schema."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return value == 2
+    if isinstance(value, str):
+        try:
+            return float(value) == 2.0
+        except ValueError:
+            return False
+    return False
+
+
 @dataclass(frozen=True)
 class OutputConfig:
     root: Path
@@ -236,7 +251,7 @@ class OutputConfig:
 
     def __post_init__(self) -> None:
         _finite("export_timeout_s", self.export_timeout_s)
-        if type(self.schema) is int and self.schema == 2:
+        if _means_schema_2(self.schema):
             raise ConfigError(SCHEMA_2_REFUSAL)
         if isinstance(self.schema, bool) or not isinstance(self.schema, int) or self.schema not in SCHEMAS:
             raise ConfigError(f"schema must be the integer 1 or 3, got {self.schema!r}")

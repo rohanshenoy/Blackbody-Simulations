@@ -260,6 +260,10 @@ def read_side(label: str, dirs: tuple[Path, Path], inputs: InputCapture,
             raise _refuse(where_sidecar, exc) from exc
         if not isinstance(sidecar, dict):
             raise PairingRefused(f"{where_sidecar} is not a JSON object")
+        try:                                             # a 2.x sidecar is refused before any of it is read (OR-062)
+            compare._refuse_interim(sidecar, sidecar_path)
+        except ComparisonInputError as exc:
+            raise PairingRefused(str(exc)) from exc
     declared = declared_keys(sidecar, where_sidecar) if sidecar is not None else None
     state: dict[str, Any] = {"schema": None, "declared": declared, "positions": None}
 

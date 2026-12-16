@@ -104,6 +104,8 @@ def _v1_frame(df):
 
 
 def _v3_frame(df):
+    if "InterceptFactor" in df.columns:
+        _refuse_v2("a 2.0 waveguide table (it has InterceptFactor)")
     if list(df.columns) != V3_COLUMNS:
         raise ValueError(f"a 3.0 waveguide table has the columns {V3_COLUMNS}, got {list(df.columns)}")
 
