@@ -1,4 +1,5 @@
-"""The assembly gate's questions about a finished job (CDX-039, CDX-038, OR-027; ledger OR-040, OR-042, HF-057).
+"""The assembly gate's questions about a finished job (CDX-039, CDX-038, OR-027; ledger OR-040, OR-042, HF-057,
+OR-062).
 
 Which acceptance does the job require? ``required_acceptance`` reads the requirement the job's manifest recorded at
 solve time, its config's ``[acceptance]`` table: ``kind`` is ``none``, ``reexport_check`` (a ``--from-solved``
@@ -6,7 +7,7 @@ re-export, judged against its source), ``grid_acceptance`` (a 35-key solve, judg
 same geometry) or ``array_run`` (a job-array task, judged by its own self-check against its frozen plan, with no
 reference job; HF-057), with the ``reference_job`` that judges it for the two reference-based kinds and, for
 ``grid_acceptance``, an optional ``t_rel_tol``. A job made before CDX-039 recorded none, so three explicit rules
-decide for it:
+decide for it, as history:
 
 1. its sidecar records ``provenance.reexport``: ``reexport_check`` against that source job;
 2. otherwise a schema-1 job: ``none``;
@@ -15,7 +16,10 @@ decide for it:
 
 The answer never depends on which report files exist, so a 35-key job whose checker never ran is refused, not taken
 as needing nothing (CDX-039). A record that is present but malformed is refused; it never falls back to these rules,
-and neither does an array task (a manifest with a ``plan`` block), which must declare its acceptance.
+and neither does an array task (a manifest with a ``plan`` block), which must declare its acceptance, nor a schema-3.x
+job, which always records its own (OR-042), a re-export included. A converted dataset (its sidecar carries
+``provenance.converted_from``) has no job acceptance at all: its source job's report binds the source files, so it is
+refused before anything of its own record is read, and a conversion mark that cannot be read is refused too (OR-062).
 
 Is the job's report still about these bytes? (CDX-038.) A checker reads every input through one ``InputCapture``,
 which records the sha256 of the very bytes each reader parsed, and writes them into its report as the ``binding``
@@ -25,7 +29,9 @@ block (``binding_block``, version ``BINDING_VERSION``). ``report_problems`` refu
 job's CSVs and manifests against its own sidecar. Assembly checks both before copying anything.
 
 A grid report must also hold the pointwise pair rows at the severities of the current policy (``expected_rows``,
-CDX-026, S42), and its tolerances include that policy, so a report made under another policy is refused.
+CDX-026, S42), and its tolerances include that policy, so a report made under another policy is refused. A re-export
+report must hold every row a passing 3.0 re-export holds, its power rows among them (``reexport_check.required_rows``,
+OR-062).
 
 An ``array_run`` report binds no reference job (``binding.reference_job`` is null, never the subject as a pretend
 reference). It is judged only against the caller's ``PlanContext``: the plan file, the sha256 the caller recorded for
@@ -46,12 +52,13 @@ target, verdicts consistent with their own fields and with the aggregate ``solve
 failure to qualify (a missed target, or AEDT's own ``Converged : No``) on otherwise usable evidence can be allowed,
 and only by the caller's explicit ``allow_unqualified``.
 
-Stdlib only: the cluster's ``assemble_tree.sbatch`` imports this module from the checkout, and
+Stdlib only at import: the cluster's ``assemble_tree.sbatch`` imports this module from the checkout, and
 ``bbsim.config`` validates its ``[acceptance]`` table with ``validate_requirement_fields``, so this module must not
 import the config. The checkers import this module too; it never imports them at module level, only inside
-``expected_tolerances`` and ``expected_rows``, since they import it. The array_run checker lives outside this package
-with the rest of the job array (OR-059): it calls ``register_array_run`` when it is imported, and an array_run report
-judged before that is refused.
+``expected_tolerances`` and ``expected_rows``, since they import it. ``required_acceptance`` reads the conversion mark
+through ``bbsim.dataset_v2`` (numpy and pandas), imported when it is called. The array_run checker lives outside this
+package with the rest of the job array (OR-059): it calls ``register_array_run`` when it is imported, and an array_run
+report judged before that is refused.
 """
 from __future__ import annotations
 
@@ -176,8 +183,20 @@ def _reexport_source(sidecar: Mapping, job: Path) -> str | None:
 
 def required_acceptance(job: Path, manifest: Mapping, sidecar: Mapping) -> Requirement:
     """The acceptance ``job`` requires, from its manifest's ``config.acceptance`` (the module docstring's rules for a
-    job made before CDX-039, never for an array task). Raises ``GateError`` naming the job and the field for a
-    malformed record, one that contradicts the sidecar's ``provenance.reexport``, or an array task declaring none."""
+    job made before CDX-039, never for an array task or a schema-3.x job). Raises ``GateError`` naming the job and the
+    field for a converted dataset or an unreadable conversion mark (before anything else is read), a malformed record,
+    one that contradicts the sidecar's ``provenance.reexport``, or an array task or a 3.x job declaring none."""
+    from bbsim import dataset_v2   # here, not at import: it needs numpy and pandas (the module docstring)
+
+    try:
+        converted = dataset_v2.converted_from(sidecar)
+    except dataset_v2.DatasetV2Error as exc:
+        raise GateError(f"{job}: its sidecar's conversion mark cannot be read ({exc}), so its acceptance cannot be "
+                        "decided (OR-062)") from None
+    if converted is not None:
+        raise GateError(f"{job}: a converted dataset has no job acceptance; its source job's report binds the source "
+                        f"files (its sidecar's provenance.converted_from records schema_version "
+                        f"{converted.get('schema_version')!r}; OR-062)")
     if not isinstance(manifest, Mapping):
         raise GateError(f"{job}: its manifest must be an object, got {type(manifest).__name__}")
     config = manifest.get("config")
@@ -215,6 +234,10 @@ def required_acceptance(job: Path, manifest: Mapping, sidecar: Mapping) -> Requi
                             "re-export, which requires reexport_check")
         return Requirement(kind, None if reference is None else _resolved(reference),
                            None if tol is None else float(tol), "recorded at solve time")
+    if dataset_v2.version_major(sidecar.get("schema_version") if isinstance(sidecar, Mapping) else None) == "3":
+        raise GateError(f"{job}: its sidecar is schema_version {sidecar['schema_version']!r}, but its manifest records "
+                        "no config.acceptance; every 3.x job records its acceptance (OR-042), and the rules for jobs "
+                        "made before CDX-039 never apply to it")
     if source is not None:
         return Requirement("reexport_check", source, None, "a re-export made before CDX-039 (provenance.reexport)")
     if _schema_major(sidecar, job) == "1":
@@ -421,11 +444,12 @@ def expected_tolerances(kind: str, t_rel_tol: float | None, policy: str | None =
 
 def expected_rows(kind: str, policy: str | None = None) -> dict[str, str]:
     """The rows a ``kind`` report must hold, by name, at their severity: the pointwise pair rows for grid acceptance
-    (CDX-026, S42), none for a re-export check, the policy's rows for an array run (HF-057). An unknown kind raises
-    ``GateError``."""
+    (CDX-026, S42), the rows of every passing 3.0 re-export for a re-export check (OR-062), the policy's rows for an
+    array run (HF-057). An unknown kind raises ``GateError``."""
     _array_policy(kind, policy)
     if kind == "reexport_check":
-        return {}
+        from bbsim import reexport_check
+        return reexport_check.required_rows()
     if kind == "grid_acceptance":
         from bbsim import grid_acceptance
         return grid_acceptance.required_rows()
@@ -550,6 +574,8 @@ def report_problems(report: object, kind: str, job: Path, requirement: Requireme
         for row, severity in required.items():
             if not any(c.get("name") == row and c.get("severity") == severity for c in checks):
                 why = (f"the {policy} policy of {CHECKERS[kind]} requires it" if array else
+                       "OR-062: every passing 3.0 re-export holds it; made before those rows, or edited"
+                       if kind == "reexport_check" else
                        "CDX-026: made under another pointwise policy, or before it")
                 problems.append(f"{name} lacks the row {row} at severity {severity} ({why}; copy it aside and rerun "
                                 "its checker, no AEDT)")
