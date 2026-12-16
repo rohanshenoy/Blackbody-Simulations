@@ -147,22 +147,6 @@ def required_rows() -> dict[str, str]:
 
 # --- small helpers ---------------------------------------------------------------------------------------------------
 
-def _major(version: object) -> str | None:
-    return version.split(".")[0] if isinstance(version, str) else None
-
-
-def _conversion_mark(sidecar: Mapping) -> str | None:
-    """Why ``sidecar`` carries a conversion mark (``provenance.converted_from``, or a provenance that cannot be read
-    for one), or None when it carries none."""
-    try:
-        mark = dataset_v2.converted_from(sidecar)
-    except dataset_v2.DatasetV2Error as exc:
-        return f"has a conversion mark that cannot be read ({exc})"
-    if mark is None:
-        return None
-    return f"carries provenance.converted_from (converted from schema_version {mark.get('schema_version')!r})"
-
-
 def _integer(value: object, where: str) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
         raise _Refused(f"{where} must be an integer, got {value!r}")
@@ -420,14 +404,14 @@ class _Acceptance:
             if not job.sidecar:
                 continue
             # The conversion mark first, before any root manifest is looked for: a converted dataset has none (OR-062).
-            mark = _conversion_mark(job.sidecar)
+            mark = dataset_v2.conversion_mark(job.sidecar)
             if mark is not None:
                 problems.append(f"the {job.label} sidecar {mark}: a converted dataset is not a job the runner wrote, "
                                 f"and is never compared as the {job.label} job")
-            elif _major(version) == INTERIM_MAJOR:
+            elif dataset_v2.version_major(version) == INTERIM_MAJOR:
                 problems.append(f"the {job.label} sidecar declares {version!r}, the interim 2.x format, which no "
                                 f"checker reads: convert the dataset to 3.0 first with {CONVERT_COMMAND}")
-            elif job is self.fresh and _major(version) == FRESH_MAJOR:
+            elif job is self.fresh and dataset_v2.version_major(version) == FRESH_MAJOR:
                 self.fresh_reportable = True
         sv, fv = declared["source"], declared["fresh"]
         if sv not in SOURCE_SCHEMAS or fv != FRESH_SCHEMA:

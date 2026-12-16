@@ -155,22 +155,6 @@ def _finite_or_none(value: float | None) -> float | None:
     return float(value) if value is not None and math.isfinite(value) else None
 
 
-def _major(version: object) -> str | None:
-    return version.split(".")[0] if isinstance(version, str) else None
-
-
-def _conversion_mark(sidecar: Mapping) -> str | None:
-    """Why ``sidecar`` carries a conversion mark (``provenance.converted_from``, or a provenance that cannot be read
-    for one), or None when it carries none."""
-    try:
-        mark = dataset_v2.converted_from(sidecar)
-    except dataset_v2.DatasetV2Error as exc:
-        return f"has a conversion mark that cannot be read ({exc})"
-    if mark is None:
-        return None
-    return f"carries provenance.converted_from (converted from schema_version {mark.get('schema_version')!r})"
-
-
 # --- the result ------------------------------------------------------------------------------------------------------
 
 @dataclass
@@ -330,15 +314,15 @@ class _Acceptance:
             version = job.sidecar.get("schema_version")
             declared[job.label] = version
             at = f"the {job.label} sidecar {sidecars[0].name}"
-            mark = _conversion_mark(job.sidecar)          # first: a converted dataset is refused as such (OR-062)
+            mark = dataset_v2.conversion_mark(job.sidecar)    # first: a converted dataset is refused as such (OR-062)
             if mark is not None:
                 problems.append(f"{at} {mark}: a converted dataset is not a job the runner wrote, and is never "
                                 f"accepted as the {job.label} job")
-            elif _major(version) == INTERIM_MAJOR:
+            elif dataset_v2.version_major(version) == INTERIM_MAJOR:
                 problems.append(f"{at} declares schema_version {version!r}, the interim 2.x format, which no checker "
                                 f"reads; the {job.label} job must be schema {major}.x, and a 2.x dataset is converted "
                                 f"to 3.0 first with {CONVERT_COMMAND}")
-            elif _major(version) != major:
+            elif dataset_v2.version_major(version) != major:
                 problems.append(f"{at} declares schema_version {version!r}; the {job.label} job must be schema "
                                 f"{major}.x")
             elif job is self.new:

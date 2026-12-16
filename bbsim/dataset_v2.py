@@ -1191,6 +1191,23 @@ def converted_from(sidecar: Mapping) -> Mapping | None:
     return value
 
 
+def conversion_mark(sidecar: Mapping) -> str | None:
+    """Why ``sidecar`` carries a conversion mark (``provenance.converted_from``, or a provenance that cannot be read
+    for one), or None when it carries none: the reason the checkers give for refusing a converted side (OR-062)."""
+    try:
+        mark = converted_from(sidecar)
+    except DatasetV2Error as exc:
+        return f"has a conversion mark that cannot be read ({exc})"
+    if mark is None:
+        return None
+    return f"carries provenance.converted_from (converted from schema_version {mark.get('schema_version')!r})"
+
+
+def version_major(version: object) -> str | None:
+    """The major of a ``schema_version`` as text ("3.0" -> "3"), or None when it is not a string."""
+    return version.split(".")[0] if isinstance(version, str) else None
+
+
 def _field(mapping: Mapping, name: str, at: str) -> Any:
     """``mapping[name]``, refused when absent, naming the whole path ``at.name``."""
     if name not in mapping:
