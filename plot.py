@@ -17,6 +17,10 @@ def load_and_pivot(csv_path):
                           before pivoting.
     """
     df = pd.read_csv(csv_path)
+    if "InterceptFactor" in df.columns:      # a 2.0 table: its OutgoingPower and fields are not 3.0's (OR-062)
+        raise ValueError(f"{csv_path}: a 2.0 waveguide table (it has InterceptFactor) is the interim 2.x format, which "
+                         "this script does not read: convert the dataset to 3.0 first with "
+                         "python -m bbsim.convert_dataset")
     df_unique = df.drop_duplicates(subset=["IWavePhi", "IWaveTheta"])
     pivot = df_unique.pivot(index="IWaveTheta", columns="IWavePhi", values="OutgoingPower")
     return pivot

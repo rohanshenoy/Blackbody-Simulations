@@ -91,6 +91,10 @@ def main(argv=None):
                 print(f"Missing file: {waveguide_path}")
                 continue  # the legacy loop crashed on an undefined DataFrame here
             waveguide_df = pd.read_csv(waveguide_path)
+            if "InterceptFactor" in waveguide_df.columns:      # a 2.0 table: its Out / In is not T (OR-062)
+                raise ValueError(f"{waveguide_path}: a 2.0 waveguide table (it has InterceptFactor) is the interim 2.x "
+                                 "format, which this script does not read: convert the dataset to 3.0 first with "
+                                 "python -m bbsim.convert_dataset")
             print(f"Loaded refined_waveguide.csv for freq={freq} GHz, Ephi={Ephi}")
             # Add a outgoing power fraction column
             waveguide_df["OutgoingPowerFraction"] = (
