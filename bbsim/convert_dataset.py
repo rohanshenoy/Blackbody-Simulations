@@ -15,15 +15,16 @@ with several sidecars (a tree's ``waveguides/``) ``--stem`` picks one. The new d
   InterceptFactor is dropped. ``far_field.csv`` and any per-polarization ``manifest.json`` are copied byte for byte.
 - The raw signed flux comes from ``exit_field.raw_powers_per_key`` of a run manifest whose sha256 is the sidecar's
   ``provenance.manifest_sha256``; without one, a 2.0-lit record gets ``t_flux * A I`` and a 2.0-dark record null.
-- The 3.0 writer's stops refuse the conversion (``REFUSED:``, nothing written) wherever they can be judged: a record
-  dark by |Re S| whose known flux is above the floor; a record lit by |Re S| whose weighted tangential field norm (sum
-  w |E_t|^2 of the fields divided by W, with the writer's quadrature weights) is not finite and positive; and the
-  sanity band (CDX-009), a key with theta >= 90 deg whose new OutgoingPower exceeds ``WEAK_REL`` of its
-  polarization's largest and whose known flux / |Re S| lies outside ``SANITY_BOUNDS`` (both ends inclusive;
-  ``dataset_v2.sanity_band_failures``), every such key named in one refusal. 3.0 selects that band by |Re S|, where
-  2.0 selected it by the flux, so a 2.0 dataset can hold keys the 3.0 writer would have stopped on.
-- Only reported, never refused: a key in the band whose flux is null (dark in 2.0, lit in 3.0, no manifest), whose
-  ratio cannot be judged. After ``CONVERTED`` the command prints a ``WARNING`` block naming each such key, else one
+- Of the 3.0 writer's stops, three refuse the conversion (``REFUSED:``, nothing written): a record dark by |Re S|
+  whose known flux is above the floor; a record lit by |Re S| whose weighted tangential field norm (sum w |E_t|^2 of
+  the fields divided by W, with the writer's quadrature weights) is not finite and positive; and the sanity band
+  (CDX-009), a key with theta >= 90 deg whose new OutgoingPower exceeds ``WEAK_REL`` of its polarization's largest and
+  whose known flux / |Re S| lies outside ``SANITY_BOUNDS`` (both ends inclusive; ``dataset_v2.sanity_band_failures``),
+  every such key named in one refusal. The writer's other stops, among them a known flux below the negative dark floor
+  and rho, are not judged here. 3.0 selects that band by |Re S|, where 2.0 selected it by the flux, so a 2.0 dataset
+  can hold keys the 3.0 writer would have stopped on.
+- Only reported, never refused: a key in the band whose flux is null (dark in 2.0, lit in 3.0, and no raw flux from
+  the run manifest), whose ratio cannot be judged. After ``CONVERTED`` the command prints a ``WARNING`` block naming each such key, else one
   ``SANITY BAND`` line saying the bound holds on every key it applies to. The output is the same either way: the
   warning is printed, not recorded.
 - The output is staged in ``<out>.partial`` and renamed to ``<out>`` as the last act. The source is never written.

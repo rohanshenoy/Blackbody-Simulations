@@ -3,6 +3,16 @@ import seaborn as sns
 import matplotlib.pyplot as plt
 import numpy as np
 
+def _read_waveguide(csv_path):
+    """Read a waveguide table; a 2.0 table (it has InterceptFactor) is refused: its OutgoingPower and fields are not
+    3.0's (OR-062)."""
+    df = pd.read_csv(csv_path)
+    if "InterceptFactor" in df.columns:
+        raise ValueError(f"{csv_path}: a 2.0 waveguide table (it has InterceptFactor) is the interim 2.x format, which "
+                         "this script does not read: convert the dataset to 3.0 first with "
+                         "python -m bbsim.convert_dataset")
+    return df
+
 def load_and_pivot(csv_path):
     """
     Load a CSV file containing waveguide simulation data and create a pivot table
@@ -16,11 +26,7 @@ def load_and_pivot(csv_path):
                           and 'OutgoingPower' as the values. Duplicate angle pairs are removed
                           before pivoting.
     """
-    df = pd.read_csv(csv_path)
-    if "InterceptFactor" in df.columns:      # a 2.0 table: its OutgoingPower and fields are not 3.0's (OR-062)
-        raise ValueError(f"{csv_path}: a 2.0 waveguide table (it has InterceptFactor) is the interim 2.x format, which "
-                         "this script does not read: convert the dataset to 3.0 first with "
-                         "python -m bbsim.convert_dataset")
+    df = _read_waveguide(csv_path)
     df_unique = df.drop_duplicates(subset=["IWavePhi", "IWaveTheta"])
     pivot = df_unique.pivot(index="IWaveTheta", columns="IWavePhi", values="OutgoingPower")
     return pivot
@@ -100,7 +106,7 @@ def plot_outgoing_power_by_incoming_angle(csv_path, fixed_param, fixed_values):
     xlabel_units = r"$\phi_{in}$ (degrees)" if col_fix == "IWaveTheta" else r"$\theta_{in}$ (degrees)"
     xlabel_no_units = r"$\phi_{in}$" if col_fix == "IWaveTheta" else r"$\theta_{in}$"
 
-    df = pd.read_csv(csv_path)
+    df = _read_waveguide(csv_path)
     if not isinstance(fixed_values, (list, tuple)):
         fixed_values = [fixed_values]
 
@@ -139,7 +145,7 @@ def plot_exit_field_by_incoming_angle(csv_path, theta_in, phi_in,
     Returns:
         None. Displays a scatter plot of |E| magnitude on the exit plane.
     """
-    df = pd.read_csv(csv_path)
+    df = _read_waveguide(csv_path)
     # Filter data for the given incoming angles and fixed coordinate slice (e.g., z=0.001)
     df_filt = df[(df["IWaveTheta"] == theta_in) & 
                  (df["IWavePhi"] == phi_in) & 
