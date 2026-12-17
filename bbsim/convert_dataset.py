@@ -15,14 +15,16 @@ with several sidecars (a tree's ``waveguides/``) ``--stem`` picks one. The new d
   InterceptFactor is dropped. ``far_field.csv`` and any per-polarization ``manifest.json`` are copied byte for byte.
 - The raw signed flux comes from ``exit_field.raw_powers_per_key`` of a run manifest whose sha256 is the sidecar's
   ``provenance.manifest_sha256``; without one, a 2.0-lit record gets ``t_flux * A I`` and a 2.0-dark record null.
-- Of the 3.0 writer's stops, two refuse the conversion (``REFUSED:``, nothing written): a record dark by |Re S| whose
-  known flux is above the floor, and a record lit by |Re S| whose weighted tangential field norm (sum w |E_t|^2 of the
-  fields divided by W, with the writer's quadrature weights) is not finite and positive.
-- The writer's sanity band is only reported, never refused: after ``CONVERTED``, the command prints one line when
-  flux / |Re S| lies in ``SANITY_BOUNDS`` on every key with theta >= 90 deg whose new OutgoingPower exceeds
-  ``WEAK_REL`` of its polarization's largest (``dataset_v2.sanity_band_failures``), else a ``WARNING`` block naming
-  each key outside it, a null flux counting as outside. 3.0 selects that band by |Re S|, where 2.0 selected it by the
-  flux, so a 2.0 dataset can hold keys the 3.0 writer would have stopped on. The output is the same either way: the
+- The 3.0 writer's stops refuse the conversion (``REFUSED:``, nothing written) wherever they can be judged: a record
+  dark by |Re S| whose known flux is above the floor; a record lit by |Re S| whose weighted tangential field norm (sum
+  w |E_t|^2 of the fields divided by W, with the writer's quadrature weights) is not finite and positive; and the
+  sanity band (CDX-009), a key with theta >= 90 deg whose new OutgoingPower exceeds ``WEAK_REL`` of its
+  polarization's largest and whose known flux / |Re S| lies outside ``SANITY_BOUNDS`` (both ends inclusive;
+  ``dataset_v2.sanity_band_failures``), every such key named in one refusal. 3.0 selects that band by |Re S|, where
+  2.0 selected it by the flux, so a 2.0 dataset can hold keys the 3.0 writer would have stopped on.
+- Only reported, never refused: a key in the band whose flux is null (dark in 2.0, lit in 3.0, no manifest), whose
+  ratio cannot be judged. After ``CONVERTED`` the command prints a ``WARNING`` block naming each such key, else one
+  ``SANITY BAND`` line saying the bound holds on every key it applies to. The output is the same either way: the
   warning is printed, not recorded.
 - The output is staged in ``<out>.partial`` and renamed to ``<out>`` as the last act. The source is never written.
 
@@ -217,11 +219,10 @@ class _Polarization:
 
 @dataclass(frozen=True)
 class BandFinding:
-    """A key the 3.0 writer's sanity band would have stopped on: its polarization, key, and flux / |Re S| (None when
-    the flux is null, so the ratio is unknown)."""
+    """A key in the 3.0 writer's sanity band whose flux is null, so its flux / |Re S| cannot be judged: its
+    polarization and key. A known ratio outside the bounds is refused, never a finding."""
     ephi: int
     key: tuple[float, float]
-    ratio: float | None
 
 
 @dataclass
@@ -229,7 +230,7 @@ class _Plan:
     stem: str
     sidecar: dict                        # the 3.0 sidecar, ``files`` waveguide entries still to be set
     polarizations: dict[int, _Polarization]
-    band: list[BandFinding]              # reported by ``main``, never written
+    band: list[BandFinding]              # null-flux keys in the band: reported by ``main``, never written
 
 
 def _is_major_2(version: object) -> bool:
@@ -564,17 +565,25 @@ def _load(source: Path, stem: str | None, manifest: Path | None) -> _Plan:
         polarizations[e] = _Polarization(f"{stem}_Ephi={e}", new, far_bytes[e],
                                          manifest_bytes.get(str(copy_path)))
 
-    # The 3.0 writer's sanity band on what is written (reported by ``main``, not refused): a null flux in the band
-    # counts as outside it, since the ratio cannot be shown to lie in the bounds. A dark record is stored 0, off the
-    # band.
+    # The 3.0 writer's sanity band on what is written (CDX-009, OR-062): a key in the band whose known flux / |Re S| is
+    # outside the bounds refuses, as the writer stops on it, every such key named; a key in the band whose flux is null
+    # cannot be judged and is reported by ``main``. A dark record is stored 0, off the band.
     thetas = [theta for _, theta in records.keys]
     band: list[BandFinding] = []
+    outside: list[str] = []
     for e in _POLARIZATIONS:
         ratios = [None if flux[e][k] is None or outgoing[e][k] == 0.0
                   else dataset_v2.sanity_ratio(flux[e][k], records.abs_re_s[e][k], incoming_w)
                   for k in range(len(records.keys))]
-        band += [BandFinding(e, records.keys[k], ratios[k])
-                 for k in dataset_v2.sanity_band_failures(thetas, outgoing[e], ratios)]
+        for k in dataset_v2.sanity_band_failures(thetas, outgoing[e], ratios):
+            if ratios[k] is None:
+                band.append(BandFinding(e, records.keys[k]))
+            else:
+                outside.append(f"Ephi={e} at {key_text(records.keys[k])}: flux / |Re S| = {ratios[k]!r}")
+    if outside:
+        lo, hi = dataset_v2.SANITY_BOUNDS
+        raise ConvertError(f"the 3.0 writer stops on flux / |Re S| outside [{lo}, {hi}] {_band_keys()} (CDX-009): "
+                           + "; ".join(outside))
 
     new_sidecar = copy.deepcopy(sidecar)
     new_sidecar["schema_version"] = SCHEMA_VERSION_V3
@@ -639,13 +648,13 @@ def _check_target(source: Path, out: Path) -> Path:
 def convert(source: Path, out: Path, *, stem: str | None = None, manifest: Path | None = None) -> Path:
     """Convert the 2.0 dataset in ``source`` (its only sidecar, or ``stem``'s) into a new 3.0 dataset ``out`` and
     return the new sidecar's path. Raises ``ConvertError`` with nothing written; a failure while staging removes only
-    the staging directory this call created. The keys the 3.0 writer's sanity band would have stopped on are not
-    refused; ``main`` prints them."""
+    the staging directory this call created. A key in the 3.0 writer's sanity band whose known flux / |Re S| is
+    outside the bounds is refused; one whose flux is null is not, and ``main`` prints it."""
     return _convert(source, out, stem=stem, manifest=manifest)[0]
 
 
 def _convert(source: Path, out: Path, *, stem: str | None, manifest: Path | None) -> tuple[Path, list[BandFinding]]:
-    """``convert``, also returning the sanity band's findings on what was written."""
+    """``convert``, also returning the sanity band's null-flux findings on what was written."""
     source, out = Path(source), Path(out)
     try:
         if not source.is_dir():
@@ -698,27 +707,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+def _band_keys() -> str:
+    """The keys the 3.0 writer's sanity band applies to, in words."""
+    return (f"where theta >= 90 deg and the stored OutgoingPower exceeds {dataset_v2.WEAK_REL:g} of its "
+            "polarization's largest")
+
+
 def band_report(band: Sequence[BandFinding]) -> list[str]:
     """The lines ``main`` prints after ``CONVERTED``: one line when the 3.0 writer's sanity band holds on every key it
-    applies to, else a block beginning ``WARNING`` that names each key, its flux / |Re S| (or that its flux is
-    unknown) and the bounds."""
+    applies to, else a block beginning ``WARNING`` that names each key whose flux is null, so its flux / |Re S| is
+    unknown. A known ratio outside the bounds never reaches here: the conversion refuses it."""
     lo, hi = dataset_v2.SANITY_BOUNDS
     bounds = f"[{lo}, {hi}]"
-    band_keys = (f"where theta >= 90 deg and the stored OutgoingPower exceeds {dataset_v2.WEAK_REL:g} of its "
-                 "polarization's largest")
     if not band:
         return [f"SANITY BAND: the 3.0 writer's bound holds on every key it applies to (flux / |Re S| in {bounds} "
-                f"{band_keys})"]
-    lines = [f"WARNING: the 3.0 writer would have stopped this dataset: flux / |Re S| is outside {bounds}, or unknown, "
-             f"on {len(band)} key(s) {band_keys} (CDX-009). The dataset is converted as it is and records nothing of "
+                f"{_band_keys()})"]
+    lines = [f"WARNING: the 3.0 writer would have stopped this dataset: flux / |Re S| is unknown (the flux is null) on "
+             f"{len(band)} key(s) {_band_keys()} (CDX-009). The dataset is converted as it is and records nothing of "
              "this; judge these keys before it is used:"]
     for finding in band:
-        where = f"Ephi={finding.ephi} at {key_text(finding.key)}"
-        if finding.ratio is None:
-            lines.append(f"  {where}: flux unknown (null: the record was dark in 2.0, so its signed flux within the "
-                         f"floor was not kept), so flux / |Re S| cannot be shown to lie in {bounds}")
-        else:
-            lines.append(f"  {where}: flux / |Re S| = {finding.ratio!r}, outside {bounds}")
+        lines.append(f"  Ephi={finding.ephi} at {key_text(finding.key)}: flux unknown (null: the record was dark in "
+                     f"2.0, so its signed flux within the floor was not kept), so flux / |Re S| cannot be shown to "
+                     f"lie in {bounds}")
     return lines
 
 
