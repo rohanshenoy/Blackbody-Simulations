@@ -1,5 +1,5 @@
 """``--verify TREE``: a written tree re-checked against BBRsim's loader rules with the standard library only, so it runs
-anywhere, Fir's bare ``python3`` included (HF-057, G4-011, G4-012, S65).
+anywhere, Fir's bare ``python3`` included (HF-057, G4-011, G4-012, S65, OR-062).
 
 It reads the tree alone: no plan, no job directory, and not the contents of ``tree_manifest.json``. Every rule below is
 one BBRsim's reader applies when it loads the tree (its code in parentheses), or the stricter form the assembler's trees
@@ -17,17 +17,19 @@ take; a tree that passes is one BBRsim's loader accepts as far as these rules re
 - every stem is a whole dataset: its sidecar beside both Ephi directories, so an orphan or a partial trio fails
   (BBR024 without the sidecar; BBR001 and BBR002 without a directory's CSVs), and no two stems of one ID name the same
   frequency ("500" and "5e2"; BBR011);
-- each Ephi directory holds ``far_field.csv`` and ``waveguide.csv``, optionally ``manifest.json``, and nothing else; an
-  empty one fails (BBR001, BBR002);
-- each sidecar is JSON as BBRsim's parser takes it (no NaN or Infinity, no number beyond a double's range), schema 2.x
-  (one schema per tree, and the trees this assembler writes are schema 2, S65), whose ``dataset_id`` and
-  ``frequency_label`` are its name's and whose ``frequency_ghz`` is within 0.1 % of the directory frequency
-  (``BBRDatasetSidecar::Parse``, BBR024); its ``far_field.columns`` and ``exit_field.columns`` are the schema-2 lists
-  (absent BBR024, otherwise BBR025); its ``files`` has exactly the four CSV keys, each recording the file's sha256,
-  bytes and rows (the non-blank lines after the header), as BBRsim's validator checks them (BBR024);
+- each Ephi directory holds ``far_field.csv`` and ``waveguide.csv``, optionally a copy of the job's ``manifest.json``
+  (listed in ``SHA256SUMS`` and verified there when present, its contents never read), and nothing else; an empty one
+  fails (BBR001, BBR002);
+- each sidecar is JSON as BBRsim's parser takes it (no NaN or Infinity, no number beyond a double's range), schema 3.x
+  (one schema per tree; a 2.x sidecar fails with the command that converts it, ``python -m bbsim.convert_dataset``,
+  OR-062), whose ``dataset_id`` and ``frequency_label`` are its name's and whose ``frequency_ghz`` is within 0.1 % of
+  the directory frequency (``BBRDatasetSidecar::Parse``, BBR024); its ``far_field.columns`` and ``exit_field.columns``
+  are the schema-3 lists, the waveguide's fifteen labels with no sixteenth column (absent BBR024, otherwise
+  BBR025); its ``files`` has exactly the four CSV keys, each recording the file's sha256, bytes and rows (the
+  non-blank lines after the header), as BBRsim's validator checks them (BBR024);
 - per dataset ID, every sidecar's ``tree_invariant.invariant`` agrees with the lowest frequency's on the blocks
   BBRsim's reader compares (``InvariantDiff``, BBR024; G4-012), through the same projection the assembly uses;
-- each CSV's header is the schema-2 column list of its file (one leading UTF-8 byte-order mark and one trailing CR
+- each CSV's header is the schema-3 column list of its file (one leading UTF-8 byte-order mark and one trailing CR
   dropped; ``BBRHFSSData`` reads the columns by position, BBR013), and the ``Freq`` of its first data row (the first
   non-empty line after the header) is within 0.1 % of the directory frequency (``CheckFrequencyColumn``, BBR009);
 - every ``SHA256SUMS`` line is ``<sha256>  <path>`` and verifies, names a file of the tree once, and every file under
@@ -62,11 +64,12 @@ WAVEGUIDES, TREE_MANIFEST, SUMS = "waveguides", "tree_manifest.json", "SHA256SUM
 SIDECAR_SUFFIX = ".dataset.json"
 CSV_NAMES = ("far_field.csv", "waveguide.csv")
 EPHI_FILES = (*CSV_NAMES, "manifest.json")
-# The schema-2 columns, by position, as BBRsim's sidecar parser requires them and BBRHFSSData reads them
+# The schema-3 columns, by position, as BBRsim's sidecar parser requires them and BBRHFSSData reads them: the
+# waveguide's fifteen labels, with no sixteenth column (OR-062)
 COLUMNS = {"far_field.csv": ("Freq", "Ephi", "IWavePhi", "IWaveTheta", "Phi", "Theta", "rEphi_real", "rEphi_imag",
                              "rEtheta_real", "rEtheta_imag"),
            "waveguide.csv": ("Freq", "Ephi", "IWavePhi", "IWaveTheta", "OutgoingPower", "IngoingPower", "X", "Y", "Z",
-                             "Ex_real", "Ex_imag", "Ey_real", "Ey_imag", "Ez_real", "Ez_imag", "InterceptFactor")}
+                             "Ex_real", "Ex_imag", "Ey_real", "Ey_imag", "Ez_real", "Ez_imag")}
 FREQ_REL = 1e-3                    # BBR009 and the sidecar's frequency_ghz: 0.1 % of the directory frequency
 CHUNK = 1 << 20
 HEAD_LIMIT = 1 << 20               # the header and the first data row are read from a CSV's first MiB
@@ -454,9 +457,15 @@ class _Verify:
             self.fail(f"{path}: {exc} (BBR024)")
             stem.sidecar_data = None
             return
-        if major != 2:
-            self.fail(f"{path}: schema_version {sidecar['schema_version']!r}; a tree of this assembler is schema 2.x "
-                      "(S65), and a schema-1 tree is BBRsim's validator's to check")
+        if major == 2:
+            self.fail(f"{path}: schema_version {sidecar['schema_version']!r} is the interim 2.x format; a tree is "
+                      "schema 3.x (OR-062), so package a 3.0 conversion of the dataset, made first with "
+                      "python -m bbsim.convert_dataset")
+            stem.sidecar_data = None
+            return
+        if major != 3:
+            self.fail(f"{path}: schema_version {sidecar['schema_version']!r}; a tree of this assembler is schema 3.x "
+                      "(OR-062), and a schema-1 tree is BBRsim's validator's to check")
             stem.sidecar_data = None
             return
         if sidecar.get("dataset_id") != stem.dataset_id:
@@ -483,7 +492,7 @@ class _Verify:
 
     def _columns(self, path: Path, sidecar: dict) -> None:
         """The declared column lists, as BBRsim's sidecar parser requires them: present (BBR024), an array (BBR024), and
-        exactly the schema-2 list of their file, strings in the order BBRHFSSData reads them (BBR025). A missing
+        exactly the schema-3 list of their file, strings in the order BBRHFSSData reads them (BBR025). A missing
         ``exit_field`` is the projection's to report."""
         for block, csv in (("far_field", "far_field.csv"), ("exit_field", "waveguide.csv")):
             parent, want = sidecar.get(block), list(COLUMNS[csv])
@@ -523,7 +532,7 @@ class _Verify:
                     self.fail(f"{path}: files[{rel!r}].{key} is {entry[key]!r}, the file gives {got!r} (BBR024)")
 
     def _csvs(self, stem: _Stem) -> None:
-        """Each CSV's header (when its sidecar is schema 2) and the Freq of its first data row."""
+        """Each CSV's header (when its sidecar is schema 3) and the Freq of its first data row."""
         for e in sorted(stem.dirs):
             for csv in CSV_NAMES:
                 rel = f"{WAVEGUIDES}/{stem.name}_Ephi={e}/{csv}"
@@ -532,7 +541,7 @@ class _Verify:
                     continue
                 want = list(COLUMNS[csv])
                 if stem.sidecar_data is not None and facts.header != want:
-                    self.fail(f"{path}: its header {facts.header!r} is not the schema-2 {csv} columns {want!r} "
+                    self.fail(f"{path}: its header {facts.header!r} is not the schema-3 {csv} columns {want!r} "
                               "(BBR013)")
                 if facts.first_row is None:
                     self.fail(f"{path}: no data row after its header" + (

@@ -1,10 +1,13 @@
-"""The HFSS dataset sidecar, schema 1.0 (agreed with the BBRSimulation session on 2026-10-04) and schema 2.0.
+"""The HFSS dataset sidecar, schema 1.0 (agreed with the BBRSimulation session on 2026-10-04) and schema 3.0 (OR-062).
 
 Built only from the run manifest as written to disk, so the sidecar cannot disagree with it. Pure:
-no AEDT; scipy is imported only for the schema-1 circular-guide Bessel zeros (the 2.0 path needs none).
+no AEDT; scipy is imported only for the schema-1 circular-guide Bessel zeros (the 3.0 path needs none).
 Canonical labels p, l, g (propagation, long, gap) are the Geant4 crack-local x, y, z and equal the exit-CS
-axes X, Y, Z. Schema 2.0 (the sidecar field list of ledger HF-047 and HF-048) is built from
-the same shared core as 1.0, so the blocks the two schemas have in common cannot drift apart.
+axes X, Y, Z. Schema 3.0 (the sidecar field list of ledger HF-047 and HF-048, less what OR-062 removed) is built from
+the same shared core as 1.0, so the blocks the schemas have in common cannot drift apart. In 3.0,
+T = OutgoingPower / IngoingPower, OutgoingPower the integral of |Re S| over the exit face (exactly 0 when dark) and
+IngoingPower A I; each key's ``transmittance.per_key`` record holds, per polarization, ``t``, ``dark`` and the measured
+flux ``exit_flux_re_s_dot_n_w``; the waveguide table has 15 columns and its exit fields are stored as exported.
 """
 from __future__ import annotations
 
@@ -30,18 +33,21 @@ TRANSMITTANCE = {
 }
 _SHAPES = {"rectangle": "box", "disc": "cylinder"}
 
-SCHEMA_VERSION_V2 = "2.0"
+SCHEMA_VERSION_V3 = "3.0"                     # OR-062: Jason's power pair, no divisor, unscaled fields
 MODEL_KIND_V2 = "screen_free_abc"
 CONVENTIONS_V2 = {"time_dependence": "exp(+j omega t)", "phasor": "peak"}
 PLANE_TOLERANCE_M_V2 = 1e-12   # X = 0 on every row; BBRsim's tolerance (CDX-023)
 REEXPORT_TOOL = "bbsim reexport_v2"
-# Circular-guide cutoff zeros, to the digits the schema-2.0 field list fixes (HF-047, OR-031; no scipy on the 2.0 path):
+# Circular-guide cutoff zeros, to the digits the schema-2.0 field list fixes (HF-047, OR-031; no scipy on the 3.0
+# path):
 X11P = 1.8411837813   # first zero of J1'  -> TE11
 X01 = 2.4048255577    # first zero of J0   -> TM01
 X21P = 3.0542369282   # first zero of J2'  -> TE21
 _CONVERGENCE_FIELDS = ("achieved", "target", "passes_completed", "max_passes", "converged", "reasons")
 _REEXPORT_FIELDS = ("source_job", "source_manifest_sha256", "git_commit")
-_EXIT_FIELD_BLOCKS = ("column_order_check", "tangential_components", "quadrature", "scale", "sampler")
+# Schema 3.0 (OR-062): the first 15 of the 2.0 labels, no sixteenth column; the exit-field blocks without ``scale``.
+_WAVEGUIDE_COLUMNS_V3 = tuple(WAVEGUIDE_COLUMNS_V2[:15])
+_EXIT_FIELD_BLOCKS_V3 = ("column_order_check", "tangential_components", "quadrature", "sampler")
 _CROSS_TERM_REL_TOL = 1e-6   # BBRsim's tolerance for valid_below_ghz against its re-derived limit
 
 
@@ -192,8 +198,8 @@ def _disc_modes_v2(radius_m: float) -> dict:
 
 
 def modes_record_v2(cross_section: Mapping[str, Any]) -> dict | None:
-    """The schema-2.0 ``modes`` block from the declared cross-section, closed forms only; None (the field is
-    omitted) for a polygon. Identical across all frequencies of one geometry (OR-031)."""
+    """The ``modes`` block of schemas 2.0 and 3.0 from the declared cross-section, closed forms only; None (the field
+    is omitted) for a polygon. Identical across all frequencies of one geometry (OR-031)."""
     shape = cross_section["shape"]
     if shape == "rectangle":
         return _rectangle_modes_v2(2 * cross_section["y_e_half_m"], 2 * cross_section["z_e_half_m"])
@@ -308,21 +314,23 @@ def build_dataset_record(manifest: Mapping[str, Any], manifest_sha256: str,
 
 
 def _require(mapping: Any, name: str, where: str) -> Any:
+    """``mapping[name]`` for the 3.0 builder; a ValueError naming ``where`` when it is absent."""
     if not isinstance(mapping, Mapping) or name not in mapping:
-        raise ValueError(f"schema-2 sidecar: {where} lacks {name!r}")
+        raise ValueError(f"dataset sidecar: {where} lacks {name!r}")
     return mapping[name]
 
 
 def _convergence_record(solver: Mapping[str, Any]) -> dict[str, Any]:
-    """provenance.convergence from the manifest's ``solver.qualified`` and ``convergence_qualification``."""
+    """provenance.convergence from the manifest's ``solver.qualified`` and ``convergence_qualification``, for the 3.0
+    builder."""
     qualified = _require(solver, "qualified", "the manifest's solver block")
     if not isinstance(qualified, bool):
-        raise ValueError(f"schema-2 sidecar: solver.qualified must be a bool, got {qualified!r}")
+        raise ValueError(f"dataset sidecar: solver.qualified must be a bool, got {qualified!r}")
     per_pol = _require(solver, "convergence_qualification", "the manifest's solver block")
     # JSON turns the integer polarization keys of the in-memory manifest into strings; accept either.
     per_pol = {str(key): value for key, value in per_pol.items()}
     if set(per_pol) != {"0", "1"}:
-        raise ValueError("schema-2 sidecar: solver.convergence_qualification must hold exactly polarizations 0 "
+        raise ValueError("dataset sidecar: solver.convergence_qualification must hold exactly polarizations 0 "
                          f"and 1, got {sorted(per_pol)}")
     per_polarization = {}
     for e in ("0", "1"):
@@ -333,50 +341,54 @@ def _convergence_record(solver: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _reexport_record(reexport: Mapping[str, Any]) -> dict[str, Any]:
-    """provenance.reexport: exactly source_job, source_manifest_sha256, tool and git_commit; the tool name is the
-    builder's, so a caller may leave it out but may not name another."""
+    """provenance.reexport, for the 3.0 builder: exactly source_job, source_manifest_sha256, tool and
+    git_commit; the tool name is the builder's, so a caller may leave it out but may not name another."""
     if not isinstance(reexport, Mapping):
-        raise ValueError(f"schema-2 sidecar: reexport must be a mapping or None, got {type(reexport).__name__}")
+        raise ValueError(f"dataset sidecar: reexport must be a mapping or None, got {type(reexport).__name__}")
     unexpected = sorted(set(reexport) - set(_REEXPORT_FIELDS) - {"tool"})
     missing = [field for field in _REEXPORT_FIELDS if field not in reexport]
     if unexpected or missing:
-        raise ValueError(f"schema-2 sidecar: reexport must hold exactly {list(_REEXPORT_FIELDS)} (and tool "
+        raise ValueError(f"dataset sidecar: reexport must hold exactly {list(_REEXPORT_FIELDS)} (and tool "
                          f"{REEXPORT_TOOL!r}); missing {missing}, unexpected {unexpected}")
     if reexport.get("tool", REEXPORT_TOOL) != REEXPORT_TOOL:
-        raise ValueError(f"schema-2 sidecar: reexport tool must be {REEXPORT_TOOL!r}, got {reexport['tool']!r}")
+        raise ValueError(f"dataset sidecar: reexport tool must be {REEXPORT_TOOL!r}, got {reexport['tool']!r}")
     return {"source_job": str(reexport["source_job"]),
             "source_manifest_sha256": reexport["source_manifest_sha256"],
             "tool": REEXPORT_TOOL, "git_commit": reexport["git_commit"]}
 
 
-def build_dataset_record_v2(manifest: Mapping[str, Any], manifest_sha256: str,
+def build_dataset_record_v3(manifest: Mapping[str, Any], manifest_sha256: str,
                             files: Mapping[str, Mapping[str, Any]], blocks: Mapping[str, Any],
                             reexport: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """The schema-2.0 sidecar for one solved frequency (HF-047, HF-048).
+    """The schema-3.0 sidecar for one solved frequency (OR-062): T = OutgoingPower / IngoingPower with OutgoingPower
+    the integral of |Re S| over the exit face (exactly 0 when dark) and IngoingPower A I, a per-key record per
+    polarization of ``t``, ``dark`` and the measured flux ``exit_flux_re_s_dot_n_w``, and the exit fields as exported.
 
     The 1.0 core (provenance, frames, excitation, far_field, exit_field, symmetry, boundaries, geometry, files)
-    plus the 2.0 additions. ``blocks`` is ``dataset_v2.DatasetV2Result.blocks``: its ``transmittance``,
-    ``exit_field`` (the five blocks), ``cross_term`` and ``far_field`` (``normalization``, ``ff_over_flux``)
-    are copied to their field-list locations, never recomputed. ``reexport`` is None for a fresh solve, else the
-    source job, its manifest hash and the git commit of the re-export. The 1.0 ``incoming_includes_cos_theta``
-    and the 1.0 ``modes`` lists do not appear. The manifest and ``blocks`` are not modified.
+    with ``exit_field.columns`` the 15 labels, plus the blocks shared with 2.0 (``model``, ``conventions``, the
+    exit grid's steps, ``plane_tolerance_m``, ``cross_term``, ``provenance.convergence`` and ``provenance.reexport``,
+    ``modes``). ``blocks`` is ``dataset_v2.DatasetV2Result.blocks``: its ``transmittance``, ``exit_field``
+    (``column_order_check``, ``tangential_components``, ``quadrature``, ``sampler``; no ``scale`` is copied),
+    ``cross_term`` and ``far_field`` (``normalization``, ``ff_over_flux``) are copied to their field-list
+    locations, never recomputed. ``reexport`` is None for a fresh solve, else the source job, its manifest hash and
+    the git commit of the re-export. The manifest and ``blocks`` are not modified.
     """
     exit_blocks = _require(blocks, "exit_field", "blocks")
     far_blocks = _require(blocks, "far_field", "blocks")
     transmittance = _require(blocks, "transmittance", "blocks")
     cross_term = _require(blocks, "cross_term", "blocks")
-    chosen = {name: _require(exit_blocks, name, "blocks['exit_field']") for name in _EXIT_FIELD_BLOCKS}
+    chosen = {name: _require(exit_blocks, name, "blocks['exit_field']") for name in _EXIT_FIELD_BLOCKS_V3}
     normalization = _require(far_blocks, "normalization", "blocks['far_field']")
     ff_over_flux = _require(far_blocks, "ff_over_flux", "blocks['far_field']")
     ef = manifest["exit_field"]
     step_mm = _require(ef, "step_mm", "the manifest's exit_field block")
     if step_mm is None or len(step_mm) != 3:
-        raise ValueError("schema-2 sidecar: the manifest's exit_field.step_mm must be [x, y, z] in mm, "
+        raise ValueError("schema-3 sidecar: the manifest's exit_field.step_mm must be [x, y, z] in mm, "
                          f"got {step_mm!r}")
     convergence = _convergence_record(manifest["solver"])
     reexport_record = None if reexport is None else _reexport_record(reexport)
 
-    record = _core_record(manifest, manifest_sha256, files, SCHEMA_VERSION_V2, WAVEGUIDE_COLUMNS_V2,
+    record = _core_record(manifest, manifest_sha256, files, SCHEMA_VERSION_V3, list(_WAVEGUIDE_COLUMNS_V3),
                           copy.deepcopy(transmittance))
     record["model"] = {"kind": MODEL_KIND_V2}
     record["conventions"] = dict(CONVENTIONS_V2)
@@ -399,7 +411,7 @@ def build_dataset_record_v2(manifest: Mapping[str, Any], manifest_sha256: str,
         valid_below = record["cross_term"].get("valid_below_ghz")
         if (not isinstance(valid_below, (int, float)) or isinstance(valid_below, bool)
                 or not math.isclose(valid_below, limit, rel_tol=_CROSS_TERM_REL_TOL)):
-            raise ValueError(f"schema-2 sidecar: cross_term.valid_below_ghz {valid_below!r} must equal "
+            raise ValueError(f"schema-3 sidecar: cross_term.valid_below_ghz {valid_below!r} must equal "
                              f"modes.polarization_filter_limit_ghz {limit!r} (BBRsim compares them to 1e-6)")
         record["modes"] = modes
     return record

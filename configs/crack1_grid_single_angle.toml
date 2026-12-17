@@ -56,7 +56,7 @@ resolution_mm = [0.0, 0.1, 0.001]
 root = "/home/rshenoy/BBRSim/outputs"
 polarizations = [0]  # the export only: both polarizations are solved (see the header)
 export_timeout_s = 300.0
-schema = 1  # schema 2 needs a theta = 90 deg key for its cell_90 divisor; this grid is theta = 180 only
+schema = 1  # one polarization (polarizations = [0]); the 3.0 format needs both
 
 [acceptance]
 kind = "array_run"

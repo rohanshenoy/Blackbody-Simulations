@@ -16,19 +16,21 @@ Conventions (recorded with every result):
 
 - ``legacy_all_components``: two schema-1.x solves; the three complex exit components read by position (HF-038), weight
   1 on every point.
-- ``raw_hfss_tangential``: either side schema 2.x; both sides' underlying HFSS (Ex, Ey), a 2.x table's per-key W undone
-  (``compare.legacy_view``), on the declared lattice: trapezoid node weights for a rectangle (``dataset_v2.node_weights``
-  on the schema-2 declaration, after point identity), 1 on every retained disc point (zero-filled rim points included,
-  HF-029). A schema-1 sidecar's ``exit_field.grid`` has min, max and count but no step; its step is (max - min) /
-  (count - 1) per axis, and the lattice must equal the schema-2 declaration to 1e-12 m with the same counts.
+- ``raw_hfss_tangential``: either side schema 3.x; both sides' HFSS (Ex, Ey) as exported (a 3.0 table stores the fields
+  unscaled, OR-062, and is read through ``compare.raw_view``), on the declared lattice: trapezoid node weights for a
+  rectangle (``dataset_v2.node_weights`` on the schema-3 declaration, after point identity), 1 on every retained disc
+  point (zero-filled rim points included, HF-029). A schema-1 sidecar's ``exit_field.grid`` has min, max and count but
+  no step; its step is (max - min) / (count - 1) per axis, and the lattice must equal the schema-3 declaration to
+  1e-12 m with the same counts.
 - ``outward_sin_theta``: the far field, V = (rEphi, rEtheta), weight sin(Theta) where sin(Theta) cos(Phi) >= 1e-6
-  (BBRsim's outward guard) and 0 elsewhere; W never applies to it.
+  (BBRsim's outward guard) and 0 elsewhere.
 
 Each side is read through one ``acceptance_gate.InputCapture``, one complete table at a time, and validated in its own
 schema over every declared key before anything is selected: finite values, the declared keys and nothing else, one
-polarization per directory, equal rows per key, and for 2.x the sidecar's records, InterceptFactor and OR-038's dark
-rule. Only then are the compared keys' rows kept. Lattices are checked, never interpolated: exit points equal to
-1e-12 m and far-field angles to 1e-9 deg in the same row order, within each side and between the sides.
+polarization per directory, equal rows per key, and for 3.x the sidecar's records, the power pair and OR-038's dark
+rule; a 2.x dataset is refused, naming the converter (OR-062). Only then are the compared keys' rows kept. Lattices
+are checked, never interpolated: exit points equal to 1e-12 m and far-field angles to 1e-9 deg in the same row order,
+within each side and between the sides.
 """
 from __future__ import annotations
 
@@ -44,7 +46,7 @@ import pandas as pd
 from bbsim import compare, dataset_v2
 from bbsim.compare import Check, ComparisonInputError, Tolerances
 from bbsim.dataset_v2 import DatasetV2Error, key_text
-from bbsim.schema import EXIT_FIELD_SLOTS, FAR_FIELD_COLUMNS, WAVEGUIDE_COLUMNS, WAVEGUIDE_COLUMNS_V2
+from bbsim.schema import EXIT_FIELD_SLOTS, FAR_FIELD_COLUMNS
 
 if TYPE_CHECKING:
     from bbsim.acceptance_gate import InputCapture
@@ -65,7 +67,7 @@ LIT_RATIO = Tolerances.pair_lit_ratio
 EXIT_1_1 = "legacy_all_components"
 EXIT_RAW = "raw_hfss_tangential"
 FAR = "outward_sin_theta"
-SCHEMA_1, SCHEMA_2 = compare.SCHEMA_1, compare.SCHEMA_2
+SCHEMA_1, SCHEMA_3 = compare.SCHEMA_1, compare.SCHEMA_3
 _EXIT_COORDS = ["X", "Y", "Z"]
 _FAR_COORDS = ["Theta", "Phi"]
 
@@ -87,11 +89,12 @@ class PairingRefused(ValueError):
 @dataclass
 class Side:
     """One dataset (its Ephi=0 and Ephi=1 directories), validated in its own schema. ``exit`` holds the 1.0 column
-    labels with a 2.x table's W undone; ``exit`` and ``far`` hold only the kept keys' rows, while ``declared``, ``m``
-    and ``dark_flag`` cover every declared key. ``m`` is |Re S| / (A I) per polarization from the key's first row
-    (schema 1 OutgoingPower / IngoingPower, schema 2 ``outgoing_power_abs_re_s_w`` / IngoingPower), before c_k or the
-    flux substitution. ``shape`` and ``grid`` are the declared exit lattice, None when the side declares none or (schema
-    1, ``lattice_refusal``) declares one that cannot be used; that is refused only by a comparison that needs it."""
+    labels over a 3.x table's unchanged values (``compare.raw_view``); ``exit`` and ``far`` hold only the kept keys'
+    rows, while ``declared``, ``m`` and ``dark_flag`` cover every declared key. ``m`` is |Re S| / (A I), OutgoingPower
+    / IngoingPower per polarization from the key's first row on both schemas, 0 on a 3.x dark record (OR-062).
+    ``dark_flag`` holds a 3.x side's records' dark flags (False on a 1.x side). ``shape`` and ``grid`` are the declared
+    exit lattice, None when the side declares none or (schema 1, ``lattice_refusal``) declares one that cannot be used;
+    that is refused only by a comparison that needs it."""
 
     label: str
     dirs: tuple[Path, Path]
@@ -171,13 +174,13 @@ def schema1_grid(record: object, where: str) -> ExitGrid:
 
 
 def _lattice(sidecar: dict | None, schema: str, where: str) -> tuple[str | None, ExitGrid | None, str | None]:
-    """(shape, grid, refusal): a 2.x side's declared lattice, refused now; a 1.x side's, whose refusal is kept for a
+    """(shape, grid, refusal): a 3.x side's declared lattice, refused now; a 1.x side's, whose refusal is kept for a
     comparison that needs it (two 1.x sides never do)."""
     if sidecar is None:
         return None, None, None
-    if schema == SCHEMA_2:
+    if schema == SCHEMA_3:
         try:
-            return (*compare._v2_lattice(sidecar, where), None)
+            return (*compare._declared_lattice(sidecar, where), None)
         except ComparisonInputError as exc:
             raise PairingRefused(str(exc)) from exc
     exit_field = sidecar.get("exit_field")
@@ -223,12 +226,13 @@ def _read_csv(stream, where: str) -> pd.DataFrame:
         raise _refuse(where, exc) from exc
 
 
-def _schema_of(columns: list[str], where: str) -> str:
-    if columns == list(WAVEGUIDE_COLUMNS):
-        return SCHEMA_1
-    if columns == list(WAVEGUIDE_COLUMNS_V2):
-        return SCHEMA_2
-    raise PairingRefused(f"{where} carries neither the 1.0 nor the 2.0 column list: {columns}")
+def _schema_of(columns: list[str], sidecar: dict | None, where: str, source: object) -> str:
+    """``compare``'s schema rule, refused here: a 2.x sidecar or header naming the converter, a 3.x header only with
+    its sidecar, the header that of the declared schema."""
+    try:
+        return compare._schema(columns, sidecar, where, source)
+    except ComparisonInputError as exc:
+        raise PairingRefused(str(exc)) from exc
 
 
 def read_side(label: str, dirs: tuple[Path, Path], inputs: InputCapture,
@@ -256,6 +260,10 @@ def read_side(label: str, dirs: tuple[Path, Path], inputs: InputCapture,
             raise _refuse(where_sidecar, exc) from exc
         if not isinstance(sidecar, dict):
             raise PairingRefused(f"{where_sidecar} is not a JSON object")
+        try:                                             # a 2.x sidecar is refused before any of it is read (OR-062)
+            compare._refuse_interim(sidecar, sidecar_path)
+        except ComparisonInputError as exc:
+            raise PairingRefused(str(exc)) from exc
     declared = declared_keys(sidecar, where_sidecar) if sidecar is not None else None
     state: dict[str, Any] = {"schema": None, "declared": declared, "positions": None}
 
@@ -273,6 +281,7 @@ def read_side(label: str, dirs: tuple[Path, Path], inputs: InputCapture,
     exit_tables: dict[int, pd.DataFrame] = {}
     far_tables: dict[int, pd.DataFrame] = {}
     m: dict[int, list[float]] = {}
+    records: dict[int, compare._V3Table] = {}
 
     for e, d in enumerate(dirs):
         path = d / "waveguide.csv"
@@ -280,21 +289,20 @@ def read_side(label: str, dirs: tuple[Path, Path], inputs: InputCapture,
 
         def read_waveguide(stream, e=e, d=d, where=where):
             df = _read_csv(stream, where)
-            schema = _schema_of([str(c) for c in df.columns], where)
+            schema = _schema_of([str(c) for c in df.columns], sidecar, where, sidecar_path)
             if state["schema"] is None:
                 state["schema"] = schema
             elif schema != state["schema"]:
                 raise PairingRefused(f"{where} is schema {schema} but Ephi=0's table is {state['schema']}")
-            if sidecar is not None and sidecar.get("schema_version") != schema:
-                raise PairingRefused(f"{where} carries the {schema} column list but its sidecar declares schema "
-                                     f"{sidecar.get('schema_version')!r}")
             try:
                 problems = compare._non_finite(where, df)
                 if problems:
                     raise ComparisonInputError("; ".join(problems))
                 if compare._ephi_of(df, d, where) != e:
                     raise ComparisonInputError(f"{where} holds another polarization than Ephi={e}")
-                view = compare.legacy_view(df, sidecar, e) if schema == SCHEMA_2 else df
+                view = df
+                if schema == SCHEMA_3:
+                    view, records[e] = compare._raw_view(df, sidecar, e, where)
             except ComparisonInputError as exc:
                 raise _refuse(where, exc) from exc
             if state["declared"] is None:
@@ -340,15 +348,12 @@ def read_side(label: str, dirs: tuple[Path, Path], inputs: InputCapture,
     schema = state["schema"]
     keys = state["declared"]
     dark = {key: (False, False) for key in keys}
-    if schema == SCHEMA_2:
-        try:
-            records = compare._v2_records(sidecar, where_sidecar)
-        except ComparisonInputError as exc:
-            raise PairingRefused(str(exc)) from exc
-        for k, key in enumerate(records.keys):
+    if schema == SCHEMA_3:
+        found = records[0].records
+        for k, key in enumerate(found.keys):
             at = dataset_v2.key_position(keys, *key)
             if at is not None:
-                dark[keys[at]] = (records.dark[0][k], records.dark[1][k])
+                dark[keys[at]] = (found.dark[0][k], found.dark[1][k])
     shape, grid, lattice_refusal = _lattice(sidecar, schema, where_sidecar)
     return Side(label, dirs, schema, sidecar, list(keys), exit_tables, far_tables,
                 {key: (m[0][k], m[1][k]) for k, key in enumerate(keys)}, dark, shape, grid, lattice_refusal)
@@ -394,7 +399,7 @@ def _point_difference(x: pd.DataFrame, y: pd.DataFrame, cols: list[str], tol: fl
 
 
 def _lattice_problems(a: Side, b: Side) -> list[str]:
-    """The declared lattice a mixed or 2.x comparison needs: both sides declare a shape and grid, and they agree."""
+    """The declared lattice a mixed or 3.x comparison needs: both sides declare a shape and grid, and they agree."""
     if a.schema == SCHEMA_1 and b.schema == SCHEMA_1:
         return []
     problems = []
@@ -456,7 +461,7 @@ def exit_weights(a: Side, b: Side, key: tuple[float, float]) -> tuple[str, np.nd
         return EXIT_1_1, np.ones(len(rows))
     if a.shape == "disc":
         return EXIT_RAW, np.ones(len(rows))
-    grid = (a if a.schema == SCHEMA_2 else b).grid
+    grid = (a if a.schema == SCHEMA_3 else b).grid
     try:
         return EXIT_RAW, dataset_v2.node_weights(rows["Y"].to_numpy(float), rows["Z"].to_numpy(float), grid)
     except DatasetV2Error as exc:
@@ -566,7 +571,7 @@ class PairingResult:
 
 def _state(m: tuple[float, float], flags: tuple[bool, bool]) -> str:
     """compare.py's band on m (dark below the floor or below DARK_RATIO of the larger, lit above LIT_RATIO), dark
-    outright when either basis carries an explicit schema-2 dark flag."""
+    outright when either basis carries an explicit schema-3 dark flag."""
     if any(flags) or max(m) < DARK_FLOOR or min(m) < DARK_RATIO * max(m):
         return "dark"
     return "lit" if min(m) > LIT_RATIO * max(m) else "between"

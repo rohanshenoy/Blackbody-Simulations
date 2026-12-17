@@ -218,7 +218,26 @@ class ExitFieldConfig:
             raise ConfigError(f"edge_samples must be an integer >= 8, got {self.edge_samples!r}")
 
 
-SCHEMAS = (1, 2)
+SCHEMAS = (1, 3)
+# The interim 2.0 format (HF-050, OR-034) is refused as a schema to write (OR-062); an existing 2.0 dataset is
+# converted on disk.
+SCHEMA_2_REFUSAL = ("output.schema = 2 is the interim format and is no longer written: use 3, and convert an existing "
+                    "2.0 dataset with python -m bbsim.convert_dataset")
+
+
+def _means_schema_2(value: object) -> bool:
+    """True for every spelling of the schema 2: the integer 2, the float 2.0, a string such as "2" or "2.0" whose
+    number is 2. A boolean is never a schema."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return value == 2
+    if isinstance(value, str):
+        try:
+            return float(value) == 2.0
+        except ValueError:
+            return False
+    return False
 
 
 @dataclass(frozen=True)
@@ -226,14 +245,16 @@ class OutputConfig:
     root: Path
     polarizations: tuple[int, ...] = (0, 1)
     export_timeout_s: float = 300.0
-    # The dataset schema the runner writes (HF-050): 2 for every new dataset; 1 keeps the 1.0 writer until the _v2
-    # trees pass BBRsim's tree check, and for diagnostics whose grid schema 2 cannot describe.
-    schema: int = 2
+    # The dataset schema the runner writes (OR-062): 3 for every new dataset (Jason's power pair, no divisor); 1 keeps
+    # the 1.0 writer for one-polarization diagnostics and the probe. 2, the interim format, is refused.
+    schema: int = 3
 
     def __post_init__(self) -> None:
         _finite("export_timeout_s", self.export_timeout_s)
+        if _means_schema_2(self.schema):
+            raise ConfigError(SCHEMA_2_REFUSAL)
         if isinstance(self.schema, bool) or not isinstance(self.schema, int) or self.schema not in SCHEMAS:
-            raise ConfigError(f"schema must be the integer 1 or 2, got {self.schema!r}")
+            raise ConfigError(f"schema must be the integer 1 or 3, got {self.schema!r}")
         if not self.polarizations or any(p not in (0, 1) for p in self.polarizations):
             raise ConfigError(f"polarizations must be a non-empty subset of [0, 1], got {list(self.polarizations)}")
         if len(set(self.polarizations)) != len(self.polarizations):

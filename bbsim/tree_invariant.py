@@ -1,16 +1,19 @@
-"""BBRsim's cross-frequency invariant of a dataset sidecar, with the standard library only (G4-012, S65, HF-057).
+"""BBRsim's cross-frequency invariant of a dataset sidecar, with the standard library only (G4-012, S65, HF-057,
+OR-062).
 
 Every frequency of one dataset ID in a tree must carry the same frequency-independent physics, or BBRsim's reader
 refuses the tree. ``invariant(sidecar)`` builds the representation its sidecar parser builds for that comparison, and
 ``invariant_diff`` compares two of them block by block as its reader does, in ``INVARIANT_BLOCKS`` order:
 
-- ``schema``: the integer major of ``schema_version`` ("1" or "1.x" is 1, "2" or "2.x" is 2);
+- ``schema``: the integer major of ``schema_version`` ("1" or "1.x" is 1, "2" or "2.x" is 2, "3" or "3.x" is 3); 2.x
+  is still recognised, so a tree mixing it with 3.x is refused for its two schemas (OR-062);
 - ``excitation``: only ``incident_phi_deg`` and ``incident_theta_deg``;
 - ``frames``: only ``hfss_global_axes_in_canonical`` and ``exit_cs_axes_in_canonical``;
 - ``symmetry`` and ``boundaries``: their blocks, whose flags must be booleans and whose boundary names strings, as
   BBRsim's loader requires (BBR024), so a value it refuses is refused here even when every frequency agrees on it;
 - ``geometry``: ``extent_mm``, and ``shape`` when the sidecar has one;
-- ``modes``: the block without ``basis`` and ``propagating_count``;
+- ``modes``: the block without ``basis`` and ``propagating_count``; under 2.x and 3.x it must carry
+  ``regime_cutoffs_ghz`` (OR-031);
 - ``cross_section``: ``exit_field.cross_section``, which is not a top-level key of a sidecar.
 
 Recorded-only fields (origins, pose text, face selectors, bounding boxes, provenance) are outside it, and so is
@@ -86,14 +89,15 @@ def _finite(block: Mapping, keys: tuple[str, ...], where: str) -> None:
 
 
 def schema_major(sidecar: Mapping) -> int:
-    """1 for ``schema_version`` "1" or "1.x", 2 for "2" or "2.x"; anything else raises ``InvariantError``."""
+    """1 for ``schema_version`` "1" or "1.x", 2 for "2" or "2.x", 3 for "3" or "3.x"; anything else raises
+    ``InvariantError``."""
     version = sidecar.get("schema_version") if isinstance(sidecar, Mapping) else None
     if not isinstance(version, str):
         raise InvariantError(f"schema_version must be a string, got {version!r}")
-    for major in (1, 2):
+    for major in (1, 2, 3):
         if version == str(major) or version.startswith(f"{major}."):
             return major
-    raise InvariantError(f"schema_version {version!r} is neither 1.x nor 2.x")
+    raise InvariantError(f"schema_version {version!r} is not 1.x, 2.x or 3.x")
 
 
 def invariant(sidecar: Mapping) -> dict:
@@ -118,8 +122,8 @@ def invariant(sidecar: Mapping) -> dict:
     if not isinstance(modes.get("mode"), str):
         raise InvariantError(f"modes.mode must be a string, got {modes.get('mode')!r}")
     _finite(modes, ("cutoff_ghz", "polarization_filter_limit_ghz"), "modes.")
-    if major == 2 and not isinstance(modes.get("regime_cutoffs_ghz"), list):
-        raise InvariantError("modes.regime_cutoffs_ghz must be a list under schema 2.x (OR-031)")
+    if major in (2, 3) and not isinstance(modes.get("regime_cutoffs_ghz"), list):
+        raise InvariantError(f"modes.regime_cutoffs_ghz must be a list under schema {major}.x (OR-031)")
     section = _block(_block(sidecar, "exit_field", ""), "cross_section", "exit_field.")
     if not isinstance(section.get("shape"), str):
         raise InvariantError(f"exit_field.cross_section.shape must be a string, got {section.get('shape')!r}")
