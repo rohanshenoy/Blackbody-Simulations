@@ -3,10 +3,11 @@
 Schema 1.0 (default): coherent polarization cross term, load-time normalization, sin(Theta)-weighted outgoing
 directions. Schema 3.x (read with its dataset sidecar): T = OutgoingPower / IngoingPower per polarization, exit
 positions and the cross term from the quadrature-weighted tangential field (Ex, Ey, read by position), a basis the
-sidecar marks dark contributing nothing to any mixture, and the mixed T returned as computed, with no cap and no
-rescale (provisional: the consumer's rule for a mixture is not decided). A 2.x dataset is not read: it is refused,
-naming the command that converts it to 3.0. Key blocks are paired by key and by position within the key, never by
-DataFrame label or block order."""
+sidecar marks dark contributing nothing to any mixture, and the mixed T returned raw, with no cap and no rescale.
+The consumer's rule is decided (G4-037): BBRsim clamps the mixed T to [0, 1] per photon and counts each crack entry
+whose unclamped T exceeds one (t_above_one=); this script returns the raw value. A 2.x dataset is not read: it is
+refused, naming the command that converts it to 3.0. Key blocks are paired by key and by position within the key,
+never by DataFrame label or block order."""
 import json
 import math
 import os
@@ -392,8 +393,9 @@ def get_S21(phi_in, theta_in, polarization_0, polarization_1, df_0, df_1, schema
         float: the mixture T_mix = a^2 T0 + b^2 T1 + 2 a b sqrt(T0 T1) Re rho for the normalized coefficients
         (a, b) (``key_transmittances``). Under 1.0, BBRsim's transmission probability for this linear polarization:
         (T0, T1) already rescaled by the key's top eigenvalue, and T_mix bounded to [0, 1] on this photon's own
-        value. Under 3.x, T_mix as computed, with no cap and no rescale (OR-062; provisional, the consumer's rule for
-        a mixture above one is not decided).
+        value. Under 3.x, the raw T_mix as computed, with no cap and no rescale (OR-062), the value BBRsim's mirror
+        calls transmittance_raw. The rule is decided (G4-037): BBRsim clamps it to [0, 1] per photon and counts each
+        entry above one.
     """
 
     norm = float(np.hypot(polarization_0, polarization_1))
